@@ -15,11 +15,13 @@ use std::{
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
+const STAGING_DIRECTORY: &str = "PublicStaging";
+
 pub async fn signed_ipa(udid: &str, app: &Path) -> Result<()> {
     // Upload one archive so iOS installs the signed bundle from a single package.
     let mut archive = tempfile::tempfile().context("无法创建临时 IPA")?;
     package_app(&mut archive, app).context("无法打包签名后的 IPA")?;
-    let remote_path = format!("PublicStaging/unity-ipa-{}.ipa", uuid::Uuid::new_v4());
+    let remote_path = format!("{STAGING_DIRECTORY}/unity-ipa-{}.ipa", uuid::Uuid::new_v4());
     let (mut afc, mut proxy) = loop {
         // The USB multiplexer can assign a different device ID during Apple login.
         match super::pairing::reconnect(udid).await {
@@ -62,6 +64,7 @@ async fn stage_ipa(
     let mut afc = AfcClient::connect(provider)
         .await
         .context("无法连接 iPhone 文件服务")?;
+    ensure_staging_directory(&mut afc).await?;
     println!("正在通过 USB 上传签名后的 IPA...");
     let result = async {
         let mut remote = afc
@@ -96,6 +99,27 @@ async fn stage_ipa(
         remove_staged(&mut afc, remote_path).await;
     }
     Ok((afc, result?))
+}
+
+async fn ensure_staging_directory(afc: &mut AfcClient) -> Result<()> {
+    let info = match afc.get_file_info_raw(STAGING_DIRECTORY).await {
+        Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {
+            match afc.mk_dir(STAGING_DIRECTORY).await {
+                Ok(()) => return Ok(()),
+                Err(IdeviceError::Afc(AfcError::ObjectExists)) => {
+                    afc.get_file_info_raw(STAGING_DIRECTORY).await
+                }
+                Err(error) => return Err(error).context("无法在 iPhone 创建 PublicStaging 目录"),
+            }
+        }
+        result => result,
+    }
+    .context("无法检查 iPhone 上的 PublicStaging 目录")?;
+    ensure!(
+        info.get("st_ifmt").is_some_and(|kind| kind == "S_IFDIR"),
+        "iPhone 上的 PublicStaging 路径不是目录"
+    );
+    Ok(())
 }
 
 async fn remove_staged(afc: &mut AfcClient, remote_path: &str) {
@@ -175,6 +199,40 @@ mod tests {
     fn reconnects_if_usbmux_loses_the_device() {
         assert!(can_reconnect(&UsbmuxdError::BadDevice.into()));
         assert!(!can_reconnect(&AfcError::NoSpaceLeft.into()));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires one paired, unlocked iPhone connected over USB"]
+    async fn stages_a_file_on_a_connected_iphone() -> Result<()> {
+        let (_, devices) = crate::pairing::devices().await?;
+        ensure!(devices.len() == 1, "Connect exactly one iPhone");
+        let (provider, _) = crate::pairing::reconnect(&devices[0].udid).await?;
+        let mut afc = AfcClient::connect(&provider).await?;
+        let directory_existed = match afc.get_file_info_raw(STAGING_DIRECTORY).await {
+            Ok(_) => true,
+            Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => false,
+            Err(error) => return Err(error.into()),
+        };
+        println!("PublicStaging existed before upload: {directory_existed}");
+        drop(afc);
+
+        let payload = b"Win2iPhone staging smoke test";
+        let mut archive = tempfile::tempfile()?;
+        archive.write_all(payload)?;
+        for _ in 0..2 {
+            let path = format!(
+                "{STAGING_DIRECTORY}/unity-ipa-test-{}.ipa",
+                uuid::Uuid::new_v4()
+            );
+            let (mut afc, _) = stage_ipa(&provider, &mut archive, &path).await?;
+            let info = afc.get_file_info_raw(&path).await;
+            afc.remove(&path).await?;
+            assert_eq!(
+                info?.get("st_size").and_then(|size| size.parse().ok()),
+                Some(payload.len())
+            );
+        }
+        Ok(())
     }
 
     #[test]
