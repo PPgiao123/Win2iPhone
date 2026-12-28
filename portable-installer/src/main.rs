@@ -8,16 +8,20 @@ mod winui;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdDevice};
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
+    anisette::remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::{
         developer_session::{DeveloperSession, DevicesApi},
         teams::DeveloperTeam,
     },
-    sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
+    sideload::{
+        SideloaderBuilder, TeamSelection,
+        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+    },
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
         keyring_storage::KeyringStorage,
+        storage::SideloadingStorage,
     },
 };
 use std::{
@@ -38,6 +42,11 @@ use zip::ZipArchive;
 
 const APP_NAME: &str = "Unity IPA Installer";
 const CREDENTIAL_STORE: &str = "UnityIpaWorkflow.IPAInstaller";
+const ANISETTE_SERVERS: &[&str] = &[
+    "https://mac-ani.jkcoxson.com",
+    "https://ani.iloader.app",
+    "https://ani3.stikstore.app",
+];
 const HELP: &str = "双击程序打开图形向导，或使用命令行：\n  Unity-IPA-Installer.exe                        打开向导（支持 Unity 打包与 IPA 安装）\n  Unity-IPA-Installer.exe <工程/归档/IPA>        自动识别 Unity 工程、.tar.gz 归档或 .ipa\n  Unity-IPA-Installer.exe --build [工程目录] [--export-only] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --from-archive [归档.tar.gz] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --rebuild-release <tag> <归档.tar.gz> [--skip-install] [--repo owner/repo] [--yes]\n  Unity-IPA-Installer.exe --download-release <tag> [保存目录] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --export-only [工程目录]\n  Unity-IPA-Installer.exe --skip-install [工程目录]\n  Unity-IPA-Installer.exe --check-env [工程目录]\n  Unity-IPA-Installer.exe --github-login\n  Unity-IPA-Installer.exe --github-logout\n  Unity-IPA-Installer.exe --inspect [IPA 路径]\n  Unity-IPA-Installer.exe --devices\n  Unity-IPA-Installer.exe --pair-device\n  Unity-IPA-Installer.exe --show-developer-mode\n  Unity-IPA-Installer.exe --check-login-network\n  Unity-IPA-Installer.exe --verify-login";
 
 #[derive(Default)]
@@ -858,6 +867,9 @@ async fn install(path: PathBuf) -> Result<()> {
         )
         .team_selection(TeamSelection::PromptOnce(choose_team))
         .max_certs_behavior(MaxCertsBehavior::Error)
+        .extensions_behavior(ExtensionsBehaviorSelection::Fixed(
+            ExtensionsBehavior::ReuseMain,
+        ))
         .storage(Box::new(KeyringStorage::new(CREDENTIAL_STORE.to_owned())))
         .machine_name(APP_NAME.to_owned())
         .build();
@@ -879,11 +891,10 @@ async fn install(path: PathBuf) -> Result<()> {
         .sign_app(
             path,
             Some(team),
-            false,
             Some(|progress: f32| async move {
                 match progress {
                     p if p == 0.1 => println!("开发证书已就绪，正在登记应用标识..."),
-                    p if p == 0.15 => println!("应用标识已就绪，正在获取描述文件..."),
+                    p if p == 0.2 => println!("应用标识与描述文件已就绪，正在准备签名..."),
                     p if p == 0.3 => println!("描述文件已就绪，正在给 IPA 签名..."),
                     _ => {}
                 }
@@ -917,15 +928,49 @@ fn write_login_result(summary: &str) -> Result<()> {
     Ok(())
 }
 
-async fn prepare_apple_account(email: &str) -> Result<AppleAccount> {
-    let anisette = RemoteV3AnisetteProvider::default()
+fn anisette_keyring_service() -> String {
+    format!("{CREDENTIAL_STORE}.iload")
+}
+
+fn reset_anisette_cache() {
+    let storage = KeyringStorage::new(anisette_keyring_service());
+    let _ = storage.delete(ANISETTE_STATE_KEY);
+}
+
+fn anisette_server_candidates() -> Vec<String> {
+    let custom = env::var("UNITY_IOS_ANISETTE_URL").ok();
+    anisette_server_candidates_with(custom.as_deref())
+}
+
+fn anisette_server_candidates_with(custom: Option<&str>) -> Vec<String> {
+    let mut servers = Vec::new();
+    if let Some(custom) = custom {
+        let trimmed = custom.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_owned()
+            } else {
+                format!("https://{trimmed}")
+            };
+            servers.push(normalized);
+        }
+    }
+    for &server in ANISETTE_SERVERS {
+        if !servers.iter().any(|existing| existing.eq_ignore_ascii_case(server)) {
+            servers.push(server.to_owned());
+        }
+    }
+    servers
+}
+
+async fn prepare_apple_account_with_server(email: &str, server: &str) -> Result<AppleAccount> {
+    let anisette = RemoteV3AnisetteProvider::default_provider()
         .map_err(|_| anyhow!("无法初始化 Anisette 服务。"))?
-        .set_storage(Box::new(KeyringStorage::new(format!(
-            "{CREDENTIAL_STORE}.iload"
-        ))));
+        .set_url(server)
+        .set_storage(Box::new(KeyringStorage::new(anisette_keyring_service())));
     let mut account = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        AppleAccount::builder(email)
+        AppleAccount::builder(&email.trim().to_ascii_lowercase())
             .anisette_provider(anisette)
             .build(),
     )
@@ -942,6 +987,34 @@ async fn prepare_apple_account(email: &str) -> Result<AppleAccount> {
     .context("连接 Anisette 签名服务超时")?
     .map_err(|error| apple_error("获取 Anisette 签名数据", &error))?;
     Ok(account)
+}
+
+async fn prepare_apple_account(email: &str) -> Result<AppleAccount> {
+    let servers = anisette_server_candidates();
+    let mut last_error = None;
+    for (index, server) in servers.iter().enumerate() {
+        if index > 0 {
+            eprintln!("⚠️ Anisette 服务切换至备用节点：{server}");
+            reset_anisette_cache();
+        }
+        match prepare_apple_account_with_server(email, server).await {
+            Ok(account) => return Ok(account),
+            Err(err) => {
+                eprintln!("⚠️ 连接 Anisette 节点 {server} 失败：{err:#}");
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("无法连接任何 Anisette 签名服务。")))
+}
+
+fn is_apple_auth_code(error: &rootcause::Report, target_code: i64) -> bool {
+    error.iter_reports().any(|entry| {
+        matches!(
+            entry.downcast_current_context::<isideload::SideloadError>(),
+            Some(isideload::SideloadError::AuthWithMessage(code, _)) if *code == target_code
+        )
+    })
 }
 
 async fn apple_login() -> Result<(String, DeveloperSession)> {
@@ -991,7 +1064,12 @@ async fn attempt_apple_login(email: &str) -> Result<DeveloperSession> {
     account
         .login(&password, |params| async move { Ok(two_factor(params)) })
         .await
-        .map_err(|error| apple_error("Apple 账户登录", &error))?;
+        .map_err(|error| {
+            if is_apple_auth_code(&error, -29004) {
+                reset_anisette_cache();
+            }
+            apple_error("Apple 账户登录", &error)
+        })?;
     drop(password);
     println!("Apple 账户登录通过，正在验证开发者会话...");
     let session = DeveloperSession::from_account(&mut account)
@@ -1004,7 +1082,10 @@ fn apple_auth_code_hint(code: i64) -> Option<&'static str> {
     match code {
         -20101 => Some("账户邮箱或密码有误，请核对后重新输入。"),
         -20970 => Some(
-            "Apple 拒绝了本次登录（常见原因：密码输错、账号触发安全校验或当前网络/Anisette 异常，可核对账密或换用其他已开双重认证的 Apple ID 重试）。",
+            "Apple 拒绝了本次登录（常见原因：邮箱或密码有误；若确认账密无误，请检查当前网络或换用其他已开双重认证的 Apple ID 重试）。",
+        ),
+        -29004 => Some(
+            "当前 Anisette 签名环境被 Apple 拒绝，已自动清理本机 Anisette 缓存，直接按 Enter 重试即可（若仍失败可尝试切换网络或设置环境变量 UNITY_IOS_ANISETTE_URL 指定其他 Anisette 服务）。",
         ),
         -22406 => Some("您的 Apple 账户已被锁定，请先前往 iforgot.apple.com 解锁后再试。"),
         -22411 | -22421 => Some("触发了 Apple 登录频率或风控限制，请稍后再试或更换网络/Apple ID。"),
@@ -1086,11 +1167,16 @@ fn apple_error(stage: &str, error: &rootcause::Report) -> anyhow::Error {
         }
         let context = entry.format_current_context_unhooked().to_string();
         let description = match context.as_str() {
-            "Failed to get anisette data for login" | "Failed to get anisette data for 2FA" => {
-                Some("Anisette 签名数据不可用")
+            "Failed to get anisette data for login"
+            | "Failed to get anisette data for 2FA"
+            | "Failed to get anisette headers" => Some("Anisette 签名数据不可用"),
+            "Failed to provision" | "Anisette provisioning timed out" => {
+                Some("Anisette 初始化失败")
             }
-            "Failed to provision" => Some("Anisette 初始化失败"),
-            "Failed to connect to provisioning socket" => Some("Anisette WebSocket 连接失败"),
+            "Failed to connect to provisioning socket"
+            | "Timed out connecting to provisioning socket. Try a different anisette server." => {
+                Some("Anisette WebSocket 连接失败")
+            }
             "Failed to parse initial login response" => Some("Apple 初始登录响应无效"),
             "Failed to parse proof login response" => Some("Apple 密码验证响应无效"),
             "Failed to compute SRP proof" => Some("无法计算 Apple 登录证明"),
@@ -1189,12 +1275,15 @@ fn choose_team(teams: &Vec<DeveloperTeam>) -> Option<String> {
 fn two_factor(params: TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
     use TwoFactorCallbackResponse::{Abort, ResendCode, SendSms, SendToDevices, SubmitCode};
 
+    if let Some(err) = &params.last_error {
+        eprintln!("双重认证提示：{err}");
+    }
     let destination = if params.sms {
         "短信"
     } else {
         "受信任的 Apple 设备"
     };
-    println!("请输入从{destination}收到的六位验证码。输入 d 改用设备通知，r 重发，q 取消。");
+    println!("Apple 已触发双重认证，请输入从{destination}收到的六位验证码。输入 d 改用设备通知，r 重发，q 取消。");
     for (index, number) in params.numbers.iter().enumerate() {
         println!(
             "输入 s{} 发送短信到尾号 {}。",
@@ -1225,5 +1314,46 @@ fn two_factor(params: TwoFactorCallbackParams) -> TwoFactorCallbackResponse {
                 eprintln!("输入无效，请输入六位数字或上方选项。");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anisette_candidates_default_and_custom_override() {
+        let defaults = anisette_server_candidates_with(None);
+        assert_eq!(defaults[0], "https://mac-ani.jkcoxson.com");
+        assert!(defaults.contains(&"https://ani.iloader.app".to_owned()));
+        assert!(defaults.contains(&"https://ani3.stikstore.app".to_owned()));
+
+        let custom = anisette_server_candidates_with(Some("ani.iloader.app/"));
+        assert_eq!(custom[0], "https://ani.iloader.app");
+        assert_eq!(
+            custom
+                .iter()
+                .filter(|url| url.eq_ignore_ascii_case("https://ani.iloader.app"))
+                .count(),
+            1
+        );
+        assert!(custom.contains(&"https://mac-ani.jkcoxson.com".to_owned()));
+    }
+
+    #[test]
+    fn apple_error_surfaces_server_message_and_29004_detection() {
+        let report: rootcause::Report = rootcause::Report::new_sendsync(
+            isideload::SideloadError::AuthWithMessage(
+                -29004,
+                "Environment mismatch".to_owned(),
+            ),
+        )
+        .into_dynamic();
+        assert!(is_apple_auth_code(&report, -29004));
+        assert!(!is_apple_auth_code(&report, -20970));
+        let rendered = apple_error("Apple 账户登录", &report).to_string();
+        assert!(rendered.contains("-29004"));
+        assert!(rendered.contains("Environment mismatch"));
+        assert!(rendered.contains("Anisette"));
     }
 }

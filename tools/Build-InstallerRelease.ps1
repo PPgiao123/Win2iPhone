@@ -38,7 +38,7 @@ New-Item -ItemType Directory -Path "$source\portable-installer","$source\tools",
 $files = @(
     '.gitignore', 'Build-Unity-Ipa.ps1', 'Build-Unity-Ipa.cmd', 'START-HERE.md',
     'tools\UnityIpaExport.cs', 'tools\Build-InstallerRelease.ps1',
-    'workflows\unity-ios-from-xcode.yml', 'licenses\LGPL-2.1.txt',
+    'workflows\unity-ios-from-xcode.yml', 'licenses\MPL-2.0.txt',
     'portable-installer\Cargo.toml', 'portable-installer\Cargo.lock', 'portable-installer\src',
     'portable-installer\Show-Developer-Mode.cmd'
 )
@@ -78,7 +78,7 @@ foreach ($privatePath in @($env:USERPROFILE, $root, $scratch, $cargoHome)) {
     }
 }
 
-foreach ($relative in @('Build-Unity-Ipa.ps1','Build-Unity-Ipa.cmd','START-HERE.md','tools\UnityIpaExport.cs','workflows\unity-ios-from-xcode.yml','licenses\LGPL-2.1.txt')) {
+foreach ($relative in @('Build-Unity-Ipa.ps1','Build-Unity-Ipa.cmd','START-HERE.md','tools\UnityIpaExport.cs','workflows\unity-ios-from-xcode.yml','licenses\MPL-2.0.txt')) {
     $copyTo = Join-Path $bundle $relative
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $copyTo))
     Copy-Item -LiteralPath (Join-Path $source $relative) -Destination $copyTo
@@ -109,26 +109,45 @@ $licenses = foreach ($line in $packages) {
     "$nameVersion | $licenseId"
 }
 if (!$licenses) { throw 'No dependency licenses were found.' }
-$lgplDependency = $licenses | Where-Object { $_ -like 'apple-codesign-quick-*' } | Sort-Object -Unique
-if (@($lgplDependency).Count -ne 1 -or $lgplDependency -notlike '*LGPL-2.1-or-later*') {
-    throw 'The LGPL signing dependency has changed. Review its distribution materials.'
+$copyleftDeps = @($licenses | Where-Object { $_ -match '\|\s*.*\b(L?GPL)\b' } | Sort-Object -Unique)
+if ($copyleftDeps.Count -gt 0) {
+    throw ("Unexpected GPL/LGPL dependencies detected: " + ($copyleftDeps -join '; '))
 }
-$signerVersion = ($lgplDependency -split ' \| ')[0]
-$cratePath = Get-ChildItem -Path "$cargoHome\registry\cache\*\$signerVersion.crate" -File | Select-Object -First 1
-if (!$cratePath) { throw "Missing exact library source archive $signerVersion.crate" }
+$mplDeps = @($licenses | Where-Object { $_ -match '\|\s*.*\bMPL-2\.0\b' } | Sort-Object -Unique)
+$signerDependency = @($mplDeps | Where-Object { $_ -like 'apple-codesign-quick-*' })
+if ($signerDependency.Count -ne 1) {
+    throw 'The MPL-2.0 signing dependency (apple-codesign-quick) has changed. Review its distribution materials.'
+}
 $lock = Get-Content -LiteralPath (Join-Path $source 'portable-installer\Cargo.lock') -Raw
-$signerNumber = [regex]::Escape($signerVersion.Substring('apple-codesign-quick-'.Length))
-$expected = [regex]::Match($lock, 'name = "apple-codesign-quick"\s+version = "' + $signerNumber + '"\s+source = "[^"]+"\s+checksum = "([a-f0-9]{64})"').Groups[1].Value
-$actual = Get-Sha256 $cratePath.FullName
-if ($expected -cne $actual) { throw 'The LGPL source archive does not match Cargo.lock.' }
-Copy-Item -LiteralPath $cratePath.FullName -Destination $thirdParty
+$mplVersions = @()
+foreach ($entry in $mplDeps) {
+    $pkgNameVer = ($entry -split ' \| ')[0]
+    $splitIdx = $pkgNameVer.LastIndexOf('-')
+    if ($splitIdx -le 0) { throw "Invalid package identifier: $pkgNameVer" }
+    $pkgName = $pkgNameVer.Substring(0, $splitIdx)
+    $pkgVer = $pkgNameVer.Substring($splitIdx + 1)
+    $cratePath = Get-ChildItem -Path "$cargoHome\registry\cache\*\$pkgNameVer.crate" -File | Select-Object -First 1
+    if (!$cratePath) { throw "Missing exact library source archive $pkgNameVer.crate" }
+    $expected = [regex]::Match(
+        $lock,
+        'name = "' + [regex]::Escape($pkgName) + '"\s+version = "' + [regex]::Escape($pkgVer) + '"\s+source = "[^"]+"\s+checksum = "([a-f0-9]{64})"'
+    ).Groups[1].Value
+    $actual = Get-Sha256 $cratePath.FullName
+    if (!$expected -or $expected -cne $actual) {
+        throw "The MPL-2.0 source archive $pkgNameVer.crate does not match Cargo.lock."
+    }
+    Copy-Item -LiteralPath $cratePath.FullName -Destination $thirdParty
+    $mplVersions += $pkgNameVer
+}
+$signerVersion = ($signerDependency[0] -split ' \| ')[0]
+$mplSummary = $mplVersions -join ', '
 
 $notices = @(
     'Third-party notices',
     '',
-    "$signerVersion is used for Mach-O code signing, under LGPL-2.1-or-later.",
-    'See licenses/LGPL-2.1.txt for the license. The accompanying source bundle includes',
-    'the exact crate from Cargo.lock and instructions to rebuild with a modified copy.',
+    "$mplSummary are used for Mach-O code signing, under MPL-2.0.",
+    'See licenses/MPL-2.0.txt for the license. The accompanying source bundle includes',
+    'the exact crates from Cargo.lock under third-party/ and instructions to rebuild with modified copies.',
     '',
     'The dependency licenses available in the crate distributions are under licenses/dependencies.',
     ''
@@ -145,7 +164,7 @@ Install the Rust MSVC toolchain, MSVC C++ tools, and Windows SDK. From this dire
 
 Use the Rust version in BUILD-INFO.txt and the supplied Cargo.lock for the release dependency versions.
 
-To replace the LGPL library, extract third-party/$signerVersion.crate with tar, edit the
+To replace the MPL-2.0 signing library, extract third-party/$signerVersion.crate with tar, edit the
 extracted source, and append this to portable-installer/Cargo.toml:
 
     [patch.crates-io]

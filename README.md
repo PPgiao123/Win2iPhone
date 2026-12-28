@@ -33,7 +33,7 @@
    - 若网络中断导致上传失败，可通过向导菜单 **4** 或 `--from-archive` 直接复用本机已导出的 `.tar.gz` 归档，无需重新导出 Unity。
 3. **Apple USB 驱动自检与真机直装**
    - 自动检测 `Apple Mobile Device Service`（已安装但停止时尝试自动拉起）；未安装时优先引导微软商店 **Apple Devices（Apple 设备）**，若检测到微软商店不可用（如内置管理员、禁用 UAC、Windows LTSC 等环境）或商店打不开，自动通过 `winget` / 苹果官方 64 位安装包直链提取并安装纯驱动 `AppleMobileDeviceSupport64.msi`；
-   - 基于开源 Rust 库 [isideload](https://github.com/nab138/isideload) 与 [idevice](https://github.com/jkcoxson/idevice) 在本机完成 Apple 登录、签名与 USB 安装，Apple 账户凭据绝不上传 GitHub。
+   - 基于开源 Rust 库 [isideload](https://github.com/nab138/isideload)（已升级至 `1.0.2`，内置多节点 Anisette V3 自动回退、登录失败重试与 Apple 原生错误原因提示）与 [idevice](https://github.com/jkcoxson/idevice) 在本机完成 Apple 登录、签名与 USB 安装，Apple 账户凭据绝不上传 GitHub。
 
 ---
 
@@ -57,4 +57,4 @@
 ```
 
 - 安装器命令行参数与 OAuth Client ID 编译说明见 [portable-installer/README.md](portable-installer/README.md)。
-- 打包可分发压缩包与许可证清单（含 `LGPL-2.1` 依赖合规源码）见 [tools/Build-InstallerRelease.ps1](tools/Build-InstallerRelease.ps1)。
+- 打包可分发压缩包与许可证清单（含 `MPL-2.0` 依赖合规源码）见 [tools/Build-InstallerRelease.ps1](tools/Build-InstallerRelease.ps1)。

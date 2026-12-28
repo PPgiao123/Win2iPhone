@@ -33,7 +33,7 @@
    - 安装完成后点 iPhone 桌面的应用图标，若提示「不受信任的开发者」，打开 **设置 → 通用 → VPN 与设备管理 → 开发者 App**，选择你的 Apple 账户点 **信任**；如出现 **允许并重新启动** 按提示操作即可。
 
 > 💡 **7 天签名过期怎么续签？**  
-> 免费个人 Apple 账户签名有效期为 7 天。到期后不需要重新编译，直接双击 `Unity-IPA-Installer.exe` 选 `2 · 安装已有的 .ipa 文件到 iPhone`，选中之前保存的 `.ipa`（位于 `%LOCALAPPDATA%\UnityIpaWorkflow\Builds\<构建ID>\IPA\`）即可秒重装。
+> 免费个人 Apple 账户签名有效期为 7 天。到期后不需要重新编译，直接双击 `Unity-IPA-Installer.exe` 选 `2 · 安装已有的 .ipa 文件到 iPhone`，程序会自动检测最近一次编译好的 `.ipa`（位于 `%LOCALAPPDATA%\UnityIpaWorkflow\Builds\<构建ID>\IPA\`），按 **Enter** 即可直接签名重装。
 
 ## 常见问题速查
 
@@ -45,3 +45,4 @@
 | 云端编译失败 | 打开窗口打印的 GitHub Actions 链接，查看 Xcode 编译步骤日志 |
 | Xcode 归档上传中途断网 | 重新打开程序选 **4 · 从已导出的 Xcode 归档续传云端编译并安装**，按 Enter 直接复用最近一次导出的 `.tar.gz`，无需重新导出 Unity |
 | 手机上传时掉线 | 保持窗口不要关闭，重新插线并解锁 iPhone 后按 **Enter** 继续 |
+| Apple 账户登录报错 | 程序会直接显示 Apple 服务器返回的原始错误原因，并支持按 **Enter** 重新输入账密重试；如默认 Anisette 节点不可用会自动回退备用节点，也可通过环境变量 `UNITY_IOS_ANISETTE_URL` 指定自定义节点 |

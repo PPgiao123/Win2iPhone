@@ -48,8 +48,9 @@ pub async fn signed_ipa(udid: &str, app: &Path) -> Result<()> {
             anyhow::Error::new(error)
                 .context("安装过程中 USB 连接中断。请先在 iPhone 上检查应用是否已安装")
         } else {
-            let report =
-                rootcause::Report::new(isideload::SideloadError::IdeviceError(error)).into();
+            let report: rootcause::Report =
+                rootcause::Report::new_sendsync(isideload::SideloadError::IdeviceError(error))
+                    .into_dynamic();
             super::apple_error("iPhone USB 安装", &report)
         }
     })
