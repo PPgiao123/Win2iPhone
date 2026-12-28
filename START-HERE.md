@@ -21,8 +21,10 @@
    - 登录你的 GitHub 账号、输入验证码并确认授权。
    - 回到黑框核对目标私有仓库名（默认 `<你的用户名>/unity-ios-builds`），按 **Enter** 开始上传 Xcode 归档并触发 GitHub Actions 的 macOS 云端编译（个人私有仓库会有对应免费/计费 Actions 额度提示）。
 
-4. **自动检测 Apple Devices 并直装到 iPhone**
-   - 若电脑未装 Apple USB 驱动，程序会自动打开微软商店 **Apple Devices（Apple 设备）** 页面，装完按 **Enter** 复检即可。
+4. **自动检测 Apple USB 驱动并直装到 iPhone**
+   - 若电脑未装 Apple USB 驱动，程序会自动检测微软商店是否可用：
+     - 微软商店正常时，默认打开微软商店 **Apple Devices（Apple 设备）** 页面；
+     - 遇到微软商店打不开（如内置管理员账户、禁用 UAC、Windows LTSC / 精简版系统）时，程序会自动切换为通过 `winget` 或苹果官方 64 位直链下载安装包并自动提取安装纯驱动组件 `AppleMobileDeviceSupport64.msi`（无需微软商店、不装多余的 iTunes 主程序），装完自动检测 `Apple Mobile Device Service` 后继续。
    - 用数据线连接并解锁 iPhone；若手机弹出「信任此电脑」，点 **信任** 并输入锁屏密码。
    - 提示「开发者模式未开启」时，打开手机 **设置 → 隐私与安全性 → 开发者模式**，打开并按提示重启解锁确认，回到 Windows 窗口按 **Enter** 继续。
    - 核对手机名称后，输入你自己的 Apple 账户、密码与双重验证码完成本地签名并安装（Apple 账户仅在本机与 Apple 官方 / Anisette 签名服务通信，绝不上传 GitHub）。

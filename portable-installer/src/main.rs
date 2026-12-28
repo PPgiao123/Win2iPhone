@@ -282,7 +282,18 @@ async fn check_environment(project_dir: Option<&Path>) -> Result<()> {
             Err(_) => println!("ℹ️ 暂未检测到插线的 USB iPhone"),
         }
     } else {
-        println!("❌ 未检测到 Apple USB 驱动服务，请在微软商店安装「Apple Devices（Apple 设备）」");
+        let store = winui::detect_store_availability();
+        if let Some(reason) = store.reason() {
+            println!("❌ 未检测到 Apple USB 驱动服务（{reason}）");
+            println!(
+                "   请运行打包向导自动提取安装苹果官方独立 USB 驱动（AppleMobileDeviceSupport64.msi），或从官网下载：{url}",
+                url = "https://www.apple.com/itunes/download/win64"
+            );
+        } else {
+            println!(
+                "❌ 未检测到 Apple USB 驱动服务，请在微软商店安装「Apple Devices（Apple 设备）」（商店打不开时运行向导可自动提取安装苹果独立 USB 驱动）"
+            );
+        }
     }
     Ok(())
 }
