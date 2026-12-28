@@ -188,7 +188,12 @@ if (!$run.workflow_run_id) { throw "GitHub 未返回运行编号。请在 https:
 Write-Host "正在等待 GitHub 编译 $($run.html_url)"
 Invoke-GitHub run watch $run.workflow_run_id --repo $Repository --exit-status --interval 10
 $download = Join-Path $work 'IPA'
-Invoke-GitHub run download $run.workflow_run_id --repo $Repository --name unity-ios-unsigned-ipa --dir $download
+New-Item -ItemType Directory -Force -Path $download | Out-Null
+try {
+    Invoke-GitHub release download $tag --repo $Repository --pattern 'unity-ios-unsigned.ipa*' --dir $download --clobber
+} catch {
+    Invoke-GitHub run download $run.workflow_run_id --repo $Repository --name unity-ios-unsigned-ipa --dir $download
+}
 $ipa = Join-Path $download 'unity-ios-unsigned.ipa'
 $manifest = (Get-Content -LiteralPath "$ipa.sha256" -Raw).Trim()
 $actual = (Get-FileHash -LiteralPath $ipa -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -30,9 +30,10 @@ const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_tok
 const GITHUB_OAUTH_APPS_URL: &str = "https://github.com/settings/developers";
 
 const UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const DOWNLOAD_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const UPLOAD_PART_MAX_ATTEMPTS: usize = 5;
 const UPLOAD_PART_TIMEOUT_SECS: u64 = 120;
-const DOWNLOAD_MAX_ATTEMPTS: usize = 5;
+const DOWNLOAD_MAX_ATTEMPTS: usize = 8;
 
 pub struct GitHubAuth {
     pub login: String,
@@ -87,6 +88,8 @@ struct ReleaseResponse {
 struct ReleaseAssetSummary {
     id: u64,
     name: String,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -424,7 +427,7 @@ pub async fn run_cloud_ipa_build(
         "安全限制：只能使用私有仓库（Private Repository）存放 Xcode 工程导出物。"
     );
 
-    sync_workflow_file(http, &auth.token, &repo_slug, &repo_info.default_branch).await?;
+    sync_workflow_file(http, &auth.token, &repo_slug, &repo_info.default_branch, false).await?;
 
     println!("正在创建私有构建 Release 并上传 Xcode 归档...");
     let release_resp: ReleaseResponse = github_post(
@@ -459,15 +462,186 @@ pub async fn run_cloud_ipa_build(
     )
     .await?;
 
-    println!("正在触发 GitHub Actions macOS 云端编译...");
-    let prev_ids = fetch_recent_run_ids(http, &auth.token, &repo_slug).await.unwrap_or_default();
-    let mut dispatch_resp = build_workflow_dispatch_request(
+    dispatch_and_download_ipa(
         http,
         &auth.token,
         &repo_slug,
         &repo_info.default_branch,
+        release_resp.id,
         &export.tag,
         &export.sha256,
+        &export.work_dir,
+    )
+    .await
+}
+
+/// Re-triggers macOS cloud compilation against an already-uploaded private Release (skipping archive upload).
+pub async fn run_cloud_ipa_build_from_existing_release(
+    http: &reqwest::Client,
+    auth: &GitHubAuth,
+    repo_override: Option<&str>,
+    release_tag: &str,
+    archive_sha256: &str,
+    work_dir: &Path,
+    auto_confirm: bool,
+) -> Result<PathBuf> {
+    let repo_slug = repo_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}/unity-ios-builds", auth.login));
+    ensure!(
+        validate_repo_slug(&repo_slug),
+        "GitHub 仓库格式必须为 owner/repo。"
+    );
+    ensure!(
+        !release_tag.is_empty()
+            && release_tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "Release 标签格式无效：{release_tag}"
+    );
+
+    if !auto_confirm {
+        let confirm = crate::prompt(&format!(
+            "复用 GitHub 私有仓库 {repo_slug} 中已上传的 Release（{release_tag}）重新触发 macOS 编译。按 Enter 继续，输入其他字符取消"
+        ))?;
+        ensure!(confirm.is_empty(), "已取消云端编译。");
+    }
+
+    let repo_url = format!("{GITHUB_API_BASE}/repos/{repo_slug}");
+    let repo_info: RepoResponse = github_get(http, &auth.token, &repo_url)
+        .send()
+        .await
+        .context("读取 GitHub 仓库失败")?
+        .error_for_status()
+        .with_context(|| format!("找不到或无法访问仓库 {repo_slug}"))?
+        .json()
+        .await?;
+    ensure!(
+        repo_info.private,
+        "安全限制：只能使用私有仓库（Private Repository）存放 Xcode 工程导出物。"
+    );
+
+    sync_workflow_file(
+        http,
+        &auth.token,
+        &repo_slug,
+        &repo_info.default_branch,
+        auto_confirm,
+    )
+    .await?;
+
+    let release_url = format!(
+        "{GITHUB_API_BASE}/repos/{repo_slug}/releases/tags/{}",
+        urlencoding::encode(release_tag)
+    );
+    let release_resp: ReleaseResponse = github_get(http, &auth.token, &release_url)
+        .send()
+        .await
+        .context("查询已有 GitHub Release 失败")?
+        .error_for_status()
+        .with_context(|| format!("在仓库 {repo_slug} 中找不到 Release：{release_tag}"))?
+        .json()
+        .await
+        .context("解析已有 GitHub Release 响应失败")?;
+
+    println!("✅ 已复用现有私有 Release：{release_tag}（跳过重新上传归档）");
+    dispatch_and_download_ipa(
+        http,
+        &auth.token,
+        &repo_slug,
+        &repo_info.default_branch,
+        release_resp.id,
+        release_tag,
+        archive_sha256,
+        work_dir,
+    )
+    .await
+}
+
+/// Downloads and SHA-256-verifies `unity-ios-unsigned.ipa` directly from an already-built private Release.
+pub async fn download_ipa_from_release_tag(
+    http: &reqwest::Client,
+    auth: &GitHubAuth,
+    repo_override: Option<&str>,
+    release_tag: &str,
+    work_dir: &Path,
+) -> Result<PathBuf> {
+    let repo_slug = repo_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}/unity-ios-builds", auth.login));
+    ensure!(
+        validate_repo_slug(&repo_slug),
+        "GitHub 仓库格式必须为 owner/repo。"
+    );
+    let release_url = format!(
+        "{GITHUB_API_BASE}/repos/{repo_slug}/releases/tags/{}",
+        urlencoding::encode(release_tag)
+    );
+    let release_resp: ReleaseResponse = github_get(http, &auth.token, &release_url)
+        .send()
+        .await
+        .context("查询已有 GitHub Release 失败")?
+        .error_for_status()
+        .with_context(|| format!("在仓库 {repo_slug} 中找不到 Release：{release_tag}"))?
+        .json()
+        .await
+        .context("解析已有 GitHub Release 响应失败")?;
+
+    let ipa_dir = work_dir.join("IPA");
+    fs::create_dir_all(&ipa_dir)?;
+    let ipa_path = ipa_dir.join("unity-ios-unsigned.ipa");
+    let sha_path = ipa_dir.join("unity-ios-unsigned.ipa.sha256");
+
+    let assets = list_release_assets(http, &auth.token, &repo_slug, release_resp.id).await?;
+    let ipa_asset = assets
+        .iter()
+        .find(|a| a.name == "unity-ios-unsigned.ipa")
+        .with_context(|| format!("Release {release_tag} 中未找到 unity-ios-unsigned.ipa 附件。"))?;
+    let sha_asset = assets
+        .iter()
+        .find(|a| a.name == "unity-ios-unsigned.ipa.sha256")
+        .with_context(|| {
+            format!("Release {release_tag} 中未找到 unity-ios-unsigned.ipa.sha256 附件。")
+        })?;
+
+    download_release_asset_to_file(&auth.token, &repo_slug, sha_asset, &sha_path).await?;
+    download_release_asset_to_file(&auth.token, &repo_slug, ipa_asset, &ipa_path).await?;
+
+    let manifest = fs::read_to_string(&sha_path)?;
+    let actual_sha = crate::unity::sha256_file(&ipa_path)?;
+    ensure!(
+        verify_sha256_manifest(&manifest, &actual_sha),
+        "下载的 IPA 未通过 SHA-256 校验。"
+    );
+
+    println!("✅ IPA 已下载并通过校验：{}", ipa_path.display());
+    Ok(ipa_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_and_download_ipa(
+    http: &reqwest::Client,
+    token: &str,
+    repo_slug: &str,
+    default_branch: &str,
+    release_id: u64,
+    release_tag: &str,
+    archive_sha256: &str,
+    work_dir: &Path,
+) -> Result<PathBuf> {
+    println!("正在触发 GitHub Actions macOS 云端编译...");
+    let prev_ids = fetch_recent_run_ids(http, token, repo_slug).await.unwrap_or_default();
+    let mut dispatch_resp = build_workflow_dispatch_request(
+        http,
+        token,
+        repo_slug,
+        default_branch,
+        release_tag,
+        archive_sha256,
         true,
     )
     .send()
@@ -479,11 +653,11 @@ pub async fn run_cloud_ipa_build(
     ) {
         dispatch_resp = build_workflow_dispatch_request(
             http,
-            &auth.token,
-            &repo_slug,
-            &repo_info.default_branch,
-            &export.tag,
-            &export.sha256,
+            token,
+            repo_slug,
+            default_branch,
+            release_tag,
+            archive_sha256,
             false,
         )
         .send()
@@ -517,10 +691,10 @@ pub async fn run_cloud_ipa_build(
             let mut found = None;
             for _ in 0..15 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Ok(runs) = fetch_recent_runs(http, &auth.token, &repo_slug).await {
+                if let Ok(runs) = fetch_recent_runs(http, token, repo_slug).await {
                     if let Some(run) = runs.into_iter().find(|r| {
                         !prev_ids.contains(&r.id)
-                            && r.head_branch.as_deref() == Some(repo_info.default_branch.as_str())
+                            && r.head_branch.as_deref() == Some(default_branch)
                     }) {
                         html_url = run.html_url;
                         found = Some(run.id);
@@ -540,7 +714,7 @@ pub async fn run_cloud_ipa_build(
     loop {
         let run: WorkflowRunSummary = github_get(
             http,
-            &auth.token,
+            token,
             &format!("{GITHUB_API_BASE}/repos/{repo_slug}/actions/runs/{run_id}"),
         )
         .send()
@@ -573,7 +747,7 @@ pub async fn run_cloud_ipa_build(
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
 
-    download_and_verify_ipa(http, &auth.token, &repo_slug, run_id, &export.work_dir).await
+    download_and_verify_ipa(http, token, repo_slug, release_id, run_id, work_dir).await
 }
 
 async fn sync_workflow_file(
@@ -581,6 +755,7 @@ async fn sync_workflow_file(
     token: &str,
     repo_slug: &str,
     default_branch: &str,
+    auto_confirm: bool,
 ) -> Result<()> {
     let contents_url =
         format!("{GITHUB_API_BASE}/repos/{repo_slug}/contents/.github/workflows/{WORKFLOW_FILE_NAME}");
@@ -595,10 +770,14 @@ async fn sync_workflow_file(
             .context("无法解码仓库中现有的工作流文件")?;
         let remote_text = String::from_utf8_lossy(&remote_bytes);
         if !normalize_newlines_equal(&remote_text, WORKFLOW_YML) {
-            let answer = crate::prompt(
-                "私有仓库中存在旧版/不同版本的构建工作流，按 Enter 自动更新为最新版，输入其他字符取消",
-            )?;
-            ensure!(answer.is_empty(), "已取消操作。");
+            if !auto_confirm {
+                let answer = crate::prompt(
+                    "私有仓库中存在旧版/不同版本的构建工作流，按 Enter 自动更新为最新版，输入其他字符取消",
+                )?;
+                ensure!(answer.is_empty(), "已取消操作。");
+            } else {
+                println!("正在自动更新私有仓库中的构建工作流为最新版...");
+            }
             github_put(http, token, &contents_url)
                 .json(&json!({
                     "message": "Update Unity iOS build workflow",
@@ -800,13 +979,13 @@ async fn upload_archive_to_release(
     Ok(())
 }
 
-async fn delete_release_asset_by_name(
+async fn list_release_assets(
     http: &reqwest::Client,
     token: &str,
     repo_slug: &str,
     release_id: u64,
-    asset_name: &str,
-) -> Result<()> {
+) -> Result<Vec<ReleaseAssetSummary>> {
+    let mut all = Vec::new();
     for page in 1..=20 {
         let list_url = format!(
             "{GITHUB_API_BASE}/repos/{repo_slug}/releases/{release_id}/assets?per_page=100&page={page}"
@@ -817,21 +996,32 @@ async fn delete_release_asset_by_name(
         }
         let assets: Vec<ReleaseAssetSummary> = resp.json().await?;
         let count = assets.len();
-        for asset in assets {
-            if asset.name == asset_name {
-                let del_url =
-                    format!("{GITHUB_API_BASE}/repos/{repo_slug}/releases/assets/{}", asset.id);
-                let _ = http
-                    .delete(&del_url)
-                    .header(AUTHORIZATION, format!("Bearer {token}"))
-                    .header(ACCEPT, "application/vnd.github+json")
-                    .header("X-GitHub-Api-Version", "2022-11-28")
-                    .send()
-                    .await;
-            }
-        }
+        all.extend(assets);
         if count < 100 {
             break;
+        }
+    }
+    Ok(all)
+}
+
+async fn delete_release_asset_by_name(
+    http: &reqwest::Client,
+    token: &str,
+    repo_slug: &str,
+    release_id: u64,
+    asset_name: &str,
+) -> Result<()> {
+    for asset in list_release_assets(http, token, repo_slug, release_id).await? {
+        if asset.name == asset_name {
+            let del_url =
+                format!("{GITHUB_API_BASE}/repos/{repo_slug}/releases/assets/{}", asset.id);
+            let _ = http
+                .delete(&del_url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(ACCEPT, "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .await;
         }
     }
     Ok(())
@@ -841,10 +1031,320 @@ async fn download_and_verify_ipa(
     http: &reqwest::Client,
     token: &str,
     repo_slug: &str,
+    release_id: u64,
     run_id: u64,
     work_dir: &Path,
 ) -> Result<PathBuf> {
     println!("云端编译成功！正在下载并校验 IPA 产物...");
+    let ipa_dir = work_dir.join("IPA");
+    fs::create_dir_all(&ipa_dir)?;
+    let ipa_path = ipa_dir.join("unity-ios-unsigned.ipa");
+    let sha_path = ipa_dir.join("unity-ios-unsigned.ipa.sha256");
+
+    let assets = list_release_assets(http, token, repo_slug, release_id)
+        .await
+        .unwrap_or_default();
+    let ipa_asset = assets.iter().find(|a| a.name == "unity-ios-unsigned.ipa");
+    let sha_asset = assets
+        .iter()
+        .find(|a| a.name == "unity-ios-unsigned.ipa.sha256");
+
+    if let (Some(ipa_asset), Some(sha_asset)) = (ipa_asset, sha_asset) {
+        download_release_asset_to_file(token, repo_slug, sha_asset, &sha_path).await?;
+        download_release_asset_to_file(token, repo_slug, ipa_asset, &ipa_path).await?;
+    } else {
+        download_ipa_from_actions_artifact(http, token, repo_slug, run_id, &ipa_dir).await?;
+    }
+
+    ensure!(
+        ipa_path.is_file() && sha_path.is_file(),
+        "产物缺少 IPA 或 SHA-256 校验文件。"
+    );
+
+    let manifest = fs::read_to_string(&sha_path)?;
+    let actual_sha = crate::unity::sha256_file(&ipa_path)?;
+    ensure!(
+        verify_sha256_manifest(&manifest, &actual_sha),
+        "下载的 IPA 未通过 SHA-256 校验。"
+    );
+
+    println!("✅ IPA 已下载并通过校验：{}", ipa_path.display());
+    Ok(ipa_path)
+}
+
+async fn resolve_release_asset_redirect_url(
+    token: &str,
+    repo_slug: &str,
+    asset_id: u64,
+) -> Result<String> {
+    let ua = format!("Unity-IPA-Installer/{}", env!("CARGO_PKG_VERSION"));
+    let asset_url = format!("{GITHUB_API_BASE}/repos/{repo_slug}/releases/assets/{asset_id}");
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        let client = reqwest::Client::builder()
+            .user_agent(&ua)
+            .http1_only()
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let res = client
+            .get(&asset_url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(ACCEPT, "application/octet-stream")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await;
+        match res {
+            Ok(resp) if resp.status().is_redirection() => {
+                let loc = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .context("GitHub 未返回 Release 附件重定向地址")?;
+                return Ok(loc.to_owned());
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                last_err = Some(anyhow::anyhow!("HTTP {status}"));
+                if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+                    break;
+                }
+            }
+            Err(err) => {
+                last_err = Some(anyhow::Error::new(err));
+            }
+        }
+        if attempt < DOWNLOAD_MAX_ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs((attempt * 2) as u64)).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("无法获取 Release 附件下载地址")))
+        .context("请求 Release 附件下载地址失败")
+}
+
+async fn download_release_asset_to_file(
+    token: &str,
+    repo_slug: &str,
+    asset: &ReleaseAssetSummary,
+    dest_path: &Path,
+) -> Result<()> {
+    let part_path = dest_path.with_file_name(format!(
+        "{}.part",
+        dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset")
+    ));
+    if part_path.exists() {
+        let _ = fs::remove_file(&part_path);
+    }
+
+    let total_size = asset.size;
+    let total_chunks = if total_size > DOWNLOAD_CHUNK_BYTES {
+        total_size.div_ceil(DOWNLOAD_CHUNK_BYTES) as usize
+    } else {
+        1
+    };
+    if total_size >= 1024 * 1024 {
+        println!(
+            "正在从私有 Release 下载 {}（{:.1} MB，分 {} 片 HTTP/1.1 断点下载）...",
+            asset.name,
+            total_size as f64 / (1024.0 * 1024.0),
+            total_chunks
+        );
+    }
+
+    let mut signed_url = resolve_release_asset_redirect_url(token, repo_slug, asset.id).await?;
+    let mut out_file = File::create(&part_path)
+        .with_context(|| format!("无法创建临时文件 {}", part_path.display()))?;
+
+    if total_size == 0 || total_chunks == 1 {
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+            if attempt > 1 {
+                if let Ok(fresh) =
+                    resolve_release_asset_redirect_url(token, repo_slug, asset.id).await
+                {
+                    signed_url = fresh;
+                }
+            }
+            let client = build_transfer_http_client()?;
+            let res: Result<Vec<u8>> = async {
+                let mut resp = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    client.get(&signed_url).send(),
+                )
+                .await
+                .context("连接 Release 附件下载服务器超时")?
+                .context("下载 Release 附件失败")?
+                .error_for_status()?;
+                let mut buf = Vec::new();
+                while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), resp.chunk())
+                    .await
+                    .context("读取 Release 附件数据超时")?
+                    .context("读取 Release 附件数据失败")?
+                {
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(buf)
+            }
+            .await;
+
+            match res {
+                Ok(bytes) => {
+                    out_file.write_all(&bytes)?;
+                    out_file.sync_all()?;
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_secs((attempt * 2) as u64)).await;
+                    }
+                }
+            }
+        }
+        drop(out_file);
+        if let Some(err) = last_err {
+            let _ = fs::remove_file(&part_path);
+            return Err(err).with_context(|| format!("下载 Release 附件 {} 失败", asset.name));
+        }
+    } else {
+        let mut downloaded_total: u64 = 0;
+        for chunk_idx in 0..total_chunks {
+            let range_start = (chunk_idx as u64) * DOWNLOAD_CHUNK_BYTES;
+            let range_end = (range_start + DOWNLOAD_CHUNK_BYTES - 1).min(total_size - 1);
+            let expected_len = (range_end - range_start + 1) as usize;
+
+            let chunk_start_time = Instant::now();
+            let mut last_err: Option<anyhow::Error> = None;
+            let mut chunk_bytes = Vec::with_capacity(expected_len);
+
+            for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+                if chunk_bytes.len() == expected_len {
+                    last_err = None;
+                    break;
+                }
+                let resume_start = range_start + chunk_bytes.len() as u64;
+                let client = build_transfer_http_client()?;
+                let range_header = format!("bytes={resume_start}-{range_end}");
+                let res: Result<bool> = async {
+                    let mut resp = tokio::time::timeout(
+                        Duration::from_secs(25),
+                        client.get(&signed_url).header(RANGE, &range_header).send(),
+                    )
+                    .await
+                    .context("连接 Release 附件下载服务器超时")?
+                    .context("请求 Release 附件分片失败")?;
+
+                    let status = resp.status();
+                    if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
+                        return Ok(true); // signal caller to refresh signed redirect URL
+                    }
+                    ensure!(
+                        status == StatusCode::PARTIAL_CONTENT
+                            || (resume_start == 0 && status.is_success()),
+                        "下载分片返回异常状态（HTTP {status}）"
+                    );
+                    while let Some(piece) =
+                        tokio::time::timeout(Duration::from_secs(15), resp.chunk())
+                            .await
+                            .context("读取 Release 附件分片超时")?
+                            .context("读取 Release 附件分片失败")?
+                    {
+                        chunk_bytes.extend_from_slice(&piece);
+                        if chunk_bytes.len() >= expected_len {
+                            chunk_bytes.truncate(expected_len);
+                            break;
+                        }
+                    }
+                    ensure!(
+                        chunk_bytes.len() == expected_len,
+                        "分片尚未收完（已收 {} / {} 字节）",
+                        chunk_bytes.len(),
+                        expected_len
+                    );
+                    Ok(false)
+                }
+                .await;
+
+                match res {
+                    Ok(false) => {
+                        last_err = None;
+                        break;
+                    }
+                    Ok(true) => {
+                        if let Ok(fresh) =
+                            resolve_release_asset_redirect_url(token, repo_slug, asset.id).await
+                        {
+                            signed_url = fresh;
+                        }
+                        last_err = Some(anyhow::anyhow!("下载直链已过期，已刷新直链"));
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    let wait_secs = (attempt as u64).min(4);
+                    eprintln!(
+                        "  ⚠️ 下载分片 {}/{total_chunks} 中断（第 {attempt}/{DOWNLOAD_MAX_ATTEMPTS} 次，已保留 {:.1} / {:.1} MB）：{}，{wait_secs} 秒后断点续传...",
+                        chunk_idx + 1,
+                        chunk_bytes.len() as f64 / (1024.0 * 1024.0),
+                        expected_len as f64 / (1024.0 * 1024.0),
+                        last_err.as_ref().map(|e| format!("{e:#}")).unwrap_or_default()
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                }
+            }
+
+            if let Some(err) = last_err {
+                drop(out_file);
+                let _ = fs::remove_file(&part_path);
+                return Err(err).with_context(|| {
+                    format!(
+                        "下载 {} 第 {}/{total_chunks} 分片失败",
+                        asset.name,
+                        chunk_idx + 1
+                    )
+                });
+            }
+
+            out_file.write_all(&chunk_bytes)?;
+            downloaded_total += expected_len as u64;
+            let elapsed = chunk_start_time.elapsed().as_secs_f64().max(0.001);
+            let speed_kbs = (expected_len as f64 / 1024.0) / elapsed;
+            let pct = (downloaded_total as f64 / total_size as f64) * 100.0;
+            println!(
+                "  [{}/{total_chunks}] 已下载 {:.1} / {:.1} MB ({pct:.1}%) · 本片耗时 {:.1}s（{speed_kbs:.0} KB/s）",
+                chunk_idx + 1,
+                downloaded_total as f64 / (1024.0 * 1024.0),
+                total_size as f64 / (1024.0 * 1024.0),
+                elapsed
+            );
+        }
+        out_file.sync_all()?;
+        drop(out_file);
+    }
+
+    if dest_path.exists() {
+        let _ = fs::remove_file(dest_path);
+    }
+    fs::rename(&part_path, dest_path)
+        .with_context(|| format!("无法保存文件到 {}", dest_path.display()))?;
+    Ok(())
+}
+
+async fn download_ipa_from_actions_artifact(
+    http: &reqwest::Client,
+    token: &str,
+    repo_slug: &str,
+    run_id: u64,
+    ipa_dir: &Path,
+) -> Result<()> {
     let list_url = format!("{GITHUB_API_BASE}/repos/{repo_slug}/actions/runs/{run_id}/artifacts");
     let artifacts: ArtifactsListResponse = github_get(http, token, &list_url)
         .send()
@@ -857,7 +1357,7 @@ async fn download_and_verify_ipa(
         .artifacts
         .into_iter()
         .find(|a| a.name == "unity-ios-unsigned-ipa" && !a.expired)
-        .context("未在 GitHub Actions 运行产物中找到有效的 unity-ios-unsigned-ipa。")?;
+        .context("未在 Release 附件或 GitHub Actions 产物中找到有效的 unity-ios-unsigned-ipa。")?;
 
     let ua = format!("Unity-IPA-Installer/{}", env!("CARGO_PKG_VERSION"));
     let no_redirect_client = reqwest::Client::builder()
@@ -869,8 +1369,6 @@ async fn download_and_verify_ipa(
         .build()?;
     let transfer_http = build_transfer_http_client()?;
 
-    let ipa_dir = work_dir.join("IPA");
-    fs::create_dir_all(&ipa_dir)?;
     let zip_part_path = ipa_dir.join("unity-ios-unsigned-artifact.zip.part");
     if zip_part_path.exists() {
         let _ = fs::remove_file(&zip_part_path);
@@ -982,20 +1480,7 @@ async fn download_and_verify_ipa(
     }
     drop(archive);
     let _ = fs::remove_file(&zip_part_path);
-
-    let ipa_path = ipa_dir.join("unity-ios-unsigned.ipa");
-    let sha_path = ipa_dir.join("unity-ios-unsigned.ipa.sha256");
-    ensure!(ipa_path.is_file() && sha_path.is_file(), "产物缺少 IPA 或 SHA-256 校验文件。");
-
-    let manifest = fs::read_to_string(&sha_path)?;
-    let actual_sha = crate::unity::sha256_file(&ipa_path)?;
-    ensure!(
-        verify_sha256_manifest(&manifest, &actual_sha),
-        "下载的 IPA 未通过 SHA-256 校验。"
-    );
-
-    println!("✅ IPA 已下载并通过校验：{}", ipa_path.display());
-    Ok(ipa_path)
+    Ok(())
 }
 
 fn github_get(http: &reqwest::Client, token: &str, url: &str) -> reqwest::RequestBuilder {

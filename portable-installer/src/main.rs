@@ -38,14 +38,16 @@ use zip::ZipArchive;
 
 const APP_NAME: &str = "Unity IPA Installer";
 const CREDENTIAL_STORE: &str = "UnityIpaWorkflow.IPAInstaller";
-const HELP: &str = "双击程序打开图形向导，或使用命令行：\n  Unity-IPA-Installer.exe                        打开向导（支持 Unity 打包与 IPA 安装）\n  Unity-IPA-Installer.exe <工程/归档/IPA>        自动识别 Unity 工程、.tar.gz 归档或 .ipa\n  Unity-IPA-Installer.exe --build [工程目录] [--export-only] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --from-archive [归档.tar.gz] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --export-only [工程目录]\n  Unity-IPA-Installer.exe --skip-install [工程目录]\n  Unity-IPA-Installer.exe --check-env [工程目录]\n  Unity-IPA-Installer.exe --github-login\n  Unity-IPA-Installer.exe --github-logout\n  Unity-IPA-Installer.exe --inspect [IPA 路径]\n  Unity-IPA-Installer.exe --devices\n  Unity-IPA-Installer.exe --pair-device\n  Unity-IPA-Installer.exe --show-developer-mode\n  Unity-IPA-Installer.exe --check-login-network\n  Unity-IPA-Installer.exe --verify-login";
+const HELP: &str = "双击程序打开图形向导，或使用命令行：\n  Unity-IPA-Installer.exe                        打开向导（支持 Unity 打包与 IPA 安装）\n  Unity-IPA-Installer.exe <工程/归档/IPA>        自动识别 Unity 工程、.tar.gz 归档或 .ipa\n  Unity-IPA-Installer.exe --build [工程目录] [--export-only] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --from-archive [归档.tar.gz] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --rebuild-release <tag> <归档.tar.gz> [--skip-install] [--repo owner/repo] [--yes]\n  Unity-IPA-Installer.exe --download-release <tag> [保存目录] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --export-only [工程目录]\n  Unity-IPA-Installer.exe --skip-install [工程目录]\n  Unity-IPA-Installer.exe --check-env [工程目录]\n  Unity-IPA-Installer.exe --github-login\n  Unity-IPA-Installer.exe --github-logout\n  Unity-IPA-Installer.exe --inspect [IPA 路径]\n  Unity-IPA-Installer.exe --devices\n  Unity-IPA-Installer.exe --pair-device\n  Unity-IPA-Installer.exe --show-developer-mode\n  Unity-IPA-Installer.exe --check-login-network\n  Unity-IPA-Installer.exe --verify-login";
 
 #[derive(Default)]
 struct BuildCliOptions {
     project_dir: Option<PathBuf>,
     archive_path: Option<PathBuf>,
+    release_tag: Option<String>,
     export_only: bool,
     skip_install: bool,
+    auto_confirm: bool,
     repo: Option<String>,
 }
 
@@ -150,6 +152,14 @@ async fn run(args: &[OsString]) -> Result<()> {
             let opts = parse_archive_args(&args[1..])?;
             cloud_build_from_archive_workflow(opts).await
         }
+        "--rebuild-release" => {
+            let opts = parse_rebuild_release_args(&args[1..])?;
+            rebuild_existing_release_workflow(opts).await
+        }
+        "--download-release" => {
+            let opts = parse_download_release_args(&args[1..])?;
+            download_existing_release_workflow(opts).await
+        }
         _ if args.len() == 1 && !first.starts_with('-') => {
             let target = PathBuf::from(&args[0]);
             if target.is_dir() {
@@ -199,6 +209,79 @@ fn parse_archive_args(args: &[OsString]) -> Result<BuildCliOptions> {
         }
         i += 1;
     }
+    Ok(opts)
+}
+
+fn parse_rebuild_release_args(args: &[OsString]) -> Result<BuildCliOptions> {
+    let mut opts = BuildCliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        match arg.as_ref() {
+            "--skip-install" => opts.skip_install = true,
+            "--yes" | "-y" => opts.auto_confirm = true,
+            "--repo" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .context("--repo 参数缺少 owner/repo 值。")?
+                    .to_string_lossy()
+                    .into_owned();
+                opts.repo = Some(value);
+            }
+            other if other.starts_with('-') => bail!("未知参数：{other}\n{HELP}"),
+            _ => {
+                if opts.release_tag.is_none() {
+                    opts.release_tag = Some(arg.into_owned());
+                } else if opts.archive_path.is_none() {
+                    opts.archive_path = Some(PathBuf::from(&args[i]));
+                } else {
+                    bail!("--rebuild-release 只需传入 <tag> 和 <归档.tar.gz>。");
+                }
+            }
+        }
+        i += 1;
+    }
+    ensure!(
+        opts.release_tag.is_some() && opts.archive_path.is_some(),
+        "用法：Unity-IPA-Installer.exe --rebuild-release <tag> <归档.tar.gz> [--skip-install] [--repo owner/repo] [--yes]"
+    );
+    Ok(opts)
+}
+
+fn parse_download_release_args(args: &[OsString]) -> Result<BuildCliOptions> {
+    let mut opts = BuildCliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        match arg.as_ref() {
+            "--skip-install" => opts.skip_install = true,
+            "--repo" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .context("--repo 参数缺少 owner/repo 值。")?
+                    .to_string_lossy()
+                    .into_owned();
+                opts.repo = Some(value);
+            }
+            other if other.starts_with('-') => bail!("未知参数：{other}\n{HELP}"),
+            _ => {
+                if opts.release_tag.is_none() {
+                    opts.release_tag = Some(arg.into_owned());
+                } else if opts.project_dir.is_none() {
+                    opts.project_dir = Some(PathBuf::from(&args[i]));
+                } else {
+                    bail!("--download-release 只需传入 <tag> 和可选的 [保存目录]。");
+                }
+            }
+        }
+        i += 1;
+    }
+    ensure!(
+        opts.release_tag.is_some(),
+        "用法：Unity-IPA-Installer.exe --download-release <tag> [保存目录] [--skip-install] [--repo owner/repo]"
+    );
     Ok(opts)
 }
 
@@ -411,6 +494,69 @@ async fn cloud_build_from_archive_workflow(opts: BuildCliOptions) -> Result<()> 
 
     let ipa_path =
         github::run_cloud_ipa_build(&http, &auth, &export, opts.repo.as_deref()).await?;
+    if opts.skip_install {
+        println!("已跳过真机安装。IPA 保存路径：{}", ipa_path.display());
+        return Ok(());
+    }
+
+    println!();
+    println!("准备将生成的 IPA 签名并安装到 iPhone...");
+    install(ipa_path).await
+}
+
+async fn rebuild_existing_release_workflow(opts: BuildCliOptions) -> Result<()> {
+    let release_tag = opts.release_tag.context("缺少 Release 标签")?;
+    let archive_path = opts.archive_path.context("缺少本地 Xcode 归档路径")?;
+    let export = unity::load_existing_archive(&archive_path)?;
+    let http = github::build_http_client()?;
+    let auth = github::ensure_github_auth(&http).await?;
+    if !opts.skip_install {
+        winui::ensure_apple_usb_ready().await?;
+    }
+
+    let ipa_path = github::run_cloud_ipa_build_from_existing_release(
+        &http,
+        &auth,
+        opts.repo.as_deref(),
+        &release_tag,
+        &export.sha256,
+        &export.work_dir,
+        opts.auto_confirm,
+    )
+    .await?;
+    if opts.skip_install {
+        println!("已跳过真机安装。IPA 保存路径：{}", ipa_path.display());
+        return Ok(());
+    }
+
+    println!();
+    println!("准备将生成的 IPA 签名并安装到 iPhone...");
+    install(ipa_path).await
+}
+
+async fn download_existing_release_workflow(opts: BuildCliOptions) -> Result<()> {
+    let release_tag = opts.release_tag.context("缺少 Release 标签")?;
+    let work_dir = match opts.project_dir {
+        Some(dir) => dir,
+        None => PathBuf::from(env::var_os("LOCALAPPDATA").context("无法定位 LOCALAPPDATA")?)
+            .join("UnityIpaWorkflow")
+            .join("Builds")
+            .join(&release_tag),
+    };
+    let http = github::build_http_client()?;
+    let auth = github::ensure_github_auth(&http).await?;
+    if !opts.skip_install {
+        winui::ensure_apple_usb_ready().await?;
+    }
+
+    let ipa_path = github::download_ipa_from_release_tag(
+        &http,
+        &auth,
+        opts.repo.as_deref(),
+        &release_tag,
+        &work_dir,
+    )
+    .await?;
     if opts.skip_install {
         println!("已跳过真机安装。IPA 保存路径：{}", ipa_path.display());
         return Ok(());
