@@ -35,7 +35,21 @@ jobs:
           [[ "$SHA256" =~ ^[0-9a-fA-F]{64}$ ]]
           cd "$RUNNER_TEMP"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern 'unity-ios-xcode.tar.gz' --output unity-ios-xcode.tar.gz
+            --pattern 'unity-ios-xcode.tar.gz*'
+          if [[ ! -f unity-ios-xcode.tar.gz ]]; then
+            shopt -s nullglob
+            parts=(unity-ios-xcode.tar.gz.part*)
+            if (( ${#parts[@]} == 0 )); then
+              echo "::error::No Xcode archive or part files found in release $RELEASE_TAG."
+              exit 1
+            fi
+            sorted=()
+            while IFS= read -r part; do
+              sorted+=("$part")
+            done < <(printf '%s\n' "${parts[@]}" | LC_ALL=C sort)
+            cat "${sorted[@]}" > unity-ios-xcode.tar.gz
+            rm -f "${sorted[@]}"
+          fi
           printf '%s  unity-ios-xcode.tar.gz\n' "$(printf '%s' "$SHA256" | tr 'A-F' 'a-f')" | shasum -a 256 -c
 
       - name: Build the unsigned iPhone app

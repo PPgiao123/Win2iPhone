@@ -38,11 +38,12 @@ use zip::ZipArchive;
 
 const APP_NAME: &str = "Unity IPA Installer";
 const CREDENTIAL_STORE: &str = "UnityIpaWorkflow.IPAInstaller";
-const HELP: &str = "双击程序打开图形向导，或使用命令行：\n  Unity-IPA-Installer.exe                        打开向导（支持 Unity 打包与 IPA 安装）\n  Unity-IPA-Installer.exe <Unity 工程或 IPA>     自动识别并打包/安装\n  Unity-IPA-Installer.exe --build [工程目录] [--export-only] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --export-only [工程目录]\n  Unity-IPA-Installer.exe --skip-install [工程目录]\n  Unity-IPA-Installer.exe --check-env [工程目录]\n  Unity-IPA-Installer.exe --github-login\n  Unity-IPA-Installer.exe --github-logout\n  Unity-IPA-Installer.exe --inspect [IPA 路径]\n  Unity-IPA-Installer.exe --devices\n  Unity-IPA-Installer.exe --pair-device\n  Unity-IPA-Installer.exe --show-developer-mode\n  Unity-IPA-Installer.exe --check-login-network\n  Unity-IPA-Installer.exe --verify-login";
+const HELP: &str = "双击程序打开图形向导，或使用命令行：\n  Unity-IPA-Installer.exe                        打开向导（支持 Unity 打包与 IPA 安装）\n  Unity-IPA-Installer.exe <工程/归档/IPA>        自动识别 Unity 工程、.tar.gz 归档或 .ipa\n  Unity-IPA-Installer.exe --build [工程目录] [--export-only] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --from-archive [归档.tar.gz] [--skip-install] [--repo owner/repo]\n  Unity-IPA-Installer.exe --export-only [工程目录]\n  Unity-IPA-Installer.exe --skip-install [工程目录]\n  Unity-IPA-Installer.exe --check-env [工程目录]\n  Unity-IPA-Installer.exe --github-login\n  Unity-IPA-Installer.exe --github-logout\n  Unity-IPA-Installer.exe --inspect [IPA 路径]\n  Unity-IPA-Installer.exe --devices\n  Unity-IPA-Installer.exe --pair-device\n  Unity-IPA-Installer.exe --show-developer-mode\n  Unity-IPA-Installer.exe --check-login-network\n  Unity-IPA-Installer.exe --verify-login";
 
 #[derive(Default)]
 struct BuildCliOptions {
     project_dir: Option<PathBuf>,
+    archive_path: Option<PathBuf>,
     export_only: bool,
     skip_install: bool,
     repo: Option<String>,
@@ -145,11 +146,21 @@ async fn run(args: &[OsString]) -> Result<()> {
             let opts = parse_build_args(args)?;
             build_unity_workflow(opts).await
         }
+        "--from-archive" => {
+            let opts = parse_archive_args(&args[1..])?;
+            cloud_build_from_archive_workflow(opts).await
+        }
         _ if args.len() == 1 && !first.starts_with('-') => {
             let target = PathBuf::from(&args[0]);
             if target.is_dir() {
                 build_unity_workflow(BuildCliOptions {
                     project_dir: Some(target),
+                    ..Default::default()
+                })
+                .await
+            } else if is_archive(&target) {
+                cloud_build_from_archive_workflow(BuildCliOptions {
+                    archive_path: Some(target),
                     ..Default::default()
                 })
                 .await
@@ -159,6 +170,36 @@ async fn run(args: &[OsString]) -> Result<()> {
         }
         _ => bail!("{HELP}"),
     }
+}
+
+fn parse_archive_args(args: &[OsString]) -> Result<BuildCliOptions> {
+    let mut opts = BuildCliOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        match arg.as_ref() {
+            "--skip-install" => opts.skip_install = true,
+            "--repo" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .context("--repo 参数缺少 owner/repo 值。")?
+                    .to_string_lossy()
+                    .into_owned();
+                opts.repo = Some(value);
+            }
+            other if other.starts_with('-') => bail!("未知参数：{other}\n{HELP}"),
+            _ => {
+                ensure!(
+                    opts.archive_path.is_none(),
+                    "只能指定一个 Xcode 归档文件（.tar.gz）。"
+                );
+                opts.archive_path = Some(PathBuf::from(&args[i]));
+            }
+        }
+        i += 1;
+    }
+    Ok(opts)
 }
 
 fn parse_build_args(args: &[OsString]) -> Result<BuildCliOptions> {
@@ -201,6 +242,7 @@ async fn run_interactive_wizard() -> Result<()> {
     println!("1 · 从 Unity 工程一键打包并安装到 iPhone（推荐）");
     println!("2 · 安装已有的 .ipa 文件到 iPhone");
     println!("3 · 检测电脑环境与 iPhone 连接");
+    println!("4 · 从已导出的 Xcode 归档（.tar.gz）续传云端编译并安装");
     let choice = prompt("请选择操作编号（直接按 Enter 默认选 1）")?;
     match choice.as_str() {
         "" | "1" => build_unity_workflow(BuildCliOptions::default()).await,
@@ -212,6 +254,7 @@ async fn run_interactive_wizard() -> Result<()> {
             let folder = winui::choose_folder("可选：选择 Unity 工程根目录进行检测（取消则仅检测系统环境）")?;
             check_environment(folder.as_deref()).await
         }
+        "4" => cloud_build_from_archive_workflow(BuildCliOptions::default()).await,
         _ => bail!("无效选项：{choice}"),
     }
 }
@@ -351,6 +394,53 @@ async fn build_unity_workflow(opts: BuildCliOptions) -> Result<()> {
     install(ipa_path).await
 }
 
+async fn cloud_build_from_archive_workflow(opts: BuildCliOptions) -> Result<()> {
+    let archive_path = match opts.archive_path {
+        Some(path) => path,
+        None => match pick_existing_archive()? {
+            Some(path) => path,
+            None => return Ok(()),
+        },
+    };
+    let export = unity::load_existing_archive(&archive_path)?;
+    let http = github::build_http_client()?;
+    let auth = github::ensure_github_auth(&http).await?;
+    if !opts.skip_install {
+        winui::ensure_apple_usb_ready().await?;
+    }
+
+    let ipa_path =
+        github::run_cloud_ipa_build(&http, &auth, &export, opts.repo.as_deref()).await?;
+    if opts.skip_install {
+        println!("已跳过真机安装。IPA 保存路径：{}", ipa_path.display());
+        return Ok(());
+    }
+
+    println!();
+    println!("准备将生成的 IPA 签名并安装到 iPhone...");
+    install(ipa_path).await
+}
+
+fn pick_existing_archive() -> Result<Option<PathBuf>> {
+    if let Some(latest) = unity::find_latest_exported_archive() {
+        let size_mb = fs::metadata(&latest)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        println!("检测到最近导出的 Xcode 归档（{size_mb:.1} MB）：");
+        println!("  {}", latest.display());
+        let answer = prompt(
+            "按 Enter 直接使用此归档续传云端编译，输入 c 手动选择其他 .tar.gz，输入 q 取消",
+        )?;
+        match answer.to_ascii_lowercase().as_str() {
+            "" => return Ok(Some(latest)),
+            "c" => return choose_archive(),
+            "q" => return Ok(None),
+            _ => bail!("无效输入：{answer}"),
+        }
+    }
+    choose_archive()
+}
+
 fn default_ipa() -> Result<Option<PathBuf>> {
     let executable = env::current_exe().context("无法确定程序所在位置")?;
     let directory = executable.parent().context("程序没有所在目录")?;
@@ -374,9 +464,32 @@ fn is_ipa(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ipa"))
 }
 
+fn is_archive(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lower.ends_with(".tar.gz") || lower.ends_with(".tgz")
+}
+
 fn choose_ipa() -> Result<Option<PathBuf>> {
-    let filter: Vec<u16> = "iOS 应用包 (*.ipa)\0*.ipa\0\0".encode_utf16().collect();
-    let title: Vec<u16> = "选择要安装到 iPhone 的 IPA\0".encode_utf16().collect();
+    choose_file(
+        "iOS 应用包 (*.ipa)\0*.ipa\0\0",
+        "选择要安装到 iPhone 的 IPA\0",
+    )
+}
+
+fn choose_archive() -> Result<Option<PathBuf>> {
+    choose_file(
+        "Xcode 归档 (*.tar.gz;*.tgz)\0*.tar.gz;*.tgz\0\0",
+        "选择已导出的 Xcode 归档 (.tar.gz)\0",
+    )
+}
+
+fn choose_file(filter_str: &str, title_str: &str) -> Result<Option<PathBuf>> {
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let title: Vec<u16> = title_str.encode_utf16().collect();
     let mut path = vec![0u16; 32_768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -392,7 +505,7 @@ fn choose_ipa() -> Result<Option<PathBuf>> {
         let error = unsafe { CommDlgExtendedError() };
         ensure!(
             error == 0,
-            "无法打开 IPA 文件选择窗口（Windows 错误 {error:#x}）。"
+            "无法打开文件选择窗口（Windows 错误 {error:#x}）。"
         );
         return Ok(None);
     }

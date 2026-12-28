@@ -27,9 +27,10 @@
      1. 调用 **Unity Hub CLI** 自动下载安装缺失模块或对应版本；
      2. 查询 Unity 官方 Releases API / CDN 自动下载并拉起 `UnitySetup-iOS-Support-for-Editor` 独立安装器；
      3. 针对国内/团结引擎或离线环境，一键打开 Unity Hub / 官网并支持装完原地复检继续。
-2. **免 `gh` CLI — 内置 GitHub OAuth Device Flow**
+2. **免 `gh` CLI — 内置 GitHub OAuth Device Flow 与大文件分片续传**
    - 直接打开浏览器跳转 GitHub 设备授权页，令牌经 **Windows DPAPI** 加密保存于本地；
-   - 全自动在**用户自己账号下**创建或复用私有构建仓库、同步 [macOS 云端工作流](workflows/unity-ios-from-xcode.yml)、上传 Xcode 归档并校验下载 IPA 的 SHA-256。
+   - 全自动在**用户自己账号下**创建或复用私有构建仓库、同步 [macOS 云端工作流](workflows/unity-ios-from-xcode.yml)；超过 8 MB 的 Xcode 归档自动拆分为 8 MB 分片走 HTTP/1.1 独立上传并支持自动重试与实时进度，下载 IPA 时同样支持断点续传与 SHA-256 校验。
+   - 若网络中断导致上传失败，可通过向导菜单 **4** 或 `--from-archive` 直接复用本机已导出的 `.tar.gz` 归档，无需重新导出 Unity。
 3. **Apple USB 驱动自检与真机直装**
    - 自动检测 `Apple Mobile Device Service`（已安装但停止时尝试自动拉起）；未安装时优先引导微软商店 **Apple Devices（Apple 设备）**，若检测到微软商店不可用（如内置管理员、禁用 UAC、Windows LTSC 等环境）或商店打不开，自动通过 `winget` / 苹果官方 64 位安装包直链提取并安装纯驱动 `AppleMobileDeviceSupport64.msi`；
    - 基于开源 Rust 库 [isideload](https://github.com/nab138/isideload) 与 [idevice](https://github.com/jkcoxson/idevice) 在本机完成 Apple 登录、签名与 USB 安装，Apple 账户凭据绝不上传 GitHub。

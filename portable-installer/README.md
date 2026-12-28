@@ -14,6 +14,7 @@
 ```powershell
 .\Unity-IPA-Installer.exe --check-env "D:\Path\To\UnityProject"
 .\Unity-IPA-Installer.exe --build "D:\Path\To\UnityProject"
+.\Unity-IPA-Installer.exe --from-archive "C:\path\unity-ios-xcode.tar.gz"
 .\Unity-IPA-Installer.exe --build "D:\Path\To\UnityProject" --export-only
 .\Unity-IPA-Installer.exe --build "D:\Path\To\UnityProject" --skip-install --repo owner/my-ios-builds
 .\Unity-IPA-Installer.exe --github-login

@@ -739,6 +739,71 @@ pub fn export_xcode_archive(
     })
 }
 
+/// Wraps an already-exported `.tar.gz` / `.tgz` Xcode archive so cloud build can be resumed without re-exporting Unity.
+pub fn load_existing_archive(archive_path: &Path) -> Result<ExportArtifact> {
+    let canonical = archive_path
+        .canonicalize()
+        .with_context(|| format!("找不到归档文件 {}", archive_path.display()))?;
+    let archive_path = strip_verbatim_prefix(&canonical);
+    ensure!(archive_path.is_file(), "所选路径不是文件：{}", archive_path.display());
+    let lower = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ensure!(
+        lower.ends_with(".tar.gz") || lower.ends_with(".tgz"),
+        "请选择 .tar.gz 或 .tgz 格式的 Xcode 归档文件。"
+    );
+    let size = fs::metadata(&archive_path)?.len();
+    ensure!(size > 0, "所选归档文件为空：{}", archive_path.display());
+
+    let tag = build_unique_tag();
+    let work_dir = archive_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default())
+                .join("UnityIpaWorkflow")
+                .join("Builds")
+                .join(&tag)
+        });
+    let log_path = work_dir.join("unity-export.log");
+    println!(
+        "正在计算已有归档 SHA-256（{:.1} MB）：{}...",
+        size as f64 / (1024.0 * 1024.0),
+        archive_path.display()
+    );
+    let sha256 = sha256_file(&archive_path)?;
+    Ok(ExportArtifact {
+        tag,
+        work_dir,
+        archive_path,
+        sha256,
+        log_path,
+    })
+}
+
+/// Finds the most recently modified `unity-ios-xcode.tar.gz` under `%LOCALAPPDATA%\UnityIpaWorkflow\Builds`.
+pub fn find_latest_exported_archive() -> Option<PathBuf> {
+    let builds_dir = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("UnityIpaWorkflow").join("Builds");
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(builds_dir).ok()?.flatten() {
+        let candidate = entry.path().join("unity-ios-xcode.tar.gz");
+        let Ok(meta) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| modified > *prev) {
+            best = Some((modified, candidate));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path).with_context(|| format!("无法读取 {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -892,6 +957,20 @@ EditorBuildSettings:
         assert!(!meta.exists());
         assert!(!editor_dir.exists());
         assert!(!editor_meta.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn loads_existing_archive_and_computes_sha256() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let archive = temp.path().join("unity-ios-xcode.tar.gz");
+        fs::write(&archive, b"synthetic tar gz payload")?;
+
+        let loaded = load_existing_archive(&archive)?;
+        assert_eq!(loaded.archive_path, strip_verbatim_prefix(&archive.canonicalize()?));
+        assert_eq!(loaded.sha256.len(), 64);
+        assert!(loaded.tag.starts_with("unity-ios-"));
+        assert!(load_existing_archive(&temp.path().join("wrong.zip")).is_err());
         Ok(())
     }
 }

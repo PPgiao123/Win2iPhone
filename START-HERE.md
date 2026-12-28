@@ -43,4 +43,5 @@
 | Unity Hub 自动安装失败 | 按提示继续使用方案 2（官方独立安装器）或方案 3 在 Unity Hub 界面手动添加 `iOS Build Support` |
 | 需要切换另一个 GitHub 账号 | 运行 `Unity-IPA-Installer.exe --github-logout`，下次打包会重新打开授权页 |
 | 云端编译失败 | 打开窗口打印的 GitHub Actions 链接，查看 Xcode 编译步骤日志 |
+| Xcode 归档上传中途断网 | 重新打开程序选 **4 · 从已导出的 Xcode 归档续传云端编译并安装**，按 Enter 直接复用最近一次导出的 `.tar.gz`，无需重新导出 Unity |
 | 手机上传时掉线 | 保持窗口不要关闭，重新插线并解锁 iPhone 后按 **Enter** 继续 |

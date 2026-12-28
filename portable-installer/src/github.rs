@@ -2,7 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use reqwest::{
     StatusCode,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, USER_AGENT},
+    header::{
+        ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, RANGE, USER_AGENT,
+    },
     redirect::Policy,
 };
 use serde::Deserialize;
@@ -10,7 +12,7 @@ use serde_json::json;
 use std::{
     env,
     fs::{self, File},
-    io::{self, Cursor},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -26,6 +28,11 @@ const GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const GITHUB_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 const GITHUB_OAUTH_APPS_URL: &str = "https://github.com/settings/developers";
+
+const UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const UPLOAD_PART_MAX_ATTEMPTS: usize = 5;
+const UPLOAD_PART_TIMEOUT_SECS: u64 = 120;
+const DOWNLOAD_MAX_ATTEMPTS: usize = 5;
 
 pub struct GitHubAuth {
     pub login: String,
@@ -72,7 +79,14 @@ struct ContentResponse {
 
 #[derive(Deserialize)]
 struct ReleaseResponse {
+    id: u64,
     upload_url: String,
+}
+
+#[derive(Deserialize)]
+struct ReleaseAssetSummary {
+    id: u64,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +130,18 @@ pub fn build_http_client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(20))
         .build()
         .context("无法初始化 HTTPS 客户端")
+}
+
+fn build_transfer_http_client() -> Result<reqwest::Client> {
+    let ua = format!("Unity-IPA-Installer/{}", env!("CARGO_PKG_VERSION"));
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_str(&ua)?);
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .http1_only()
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .context("无法初始化大文件传输客户端")
 }
 
 fn auth_dir() -> Result<PathBuf> {
@@ -423,22 +449,15 @@ pub async fn run_cloud_ipa_build(
     .context("解析 GitHub Release 响应失败")?;
 
     let upload_base = strip_upload_url_template(&release_resp.upload_url);
-    let upload_url = format!("{upload_base}?name=unity-ios-xcode.tar.gz");
-    let archive_bytes = fs::read(&export.archive_path)
-        .with_context(|| format!("无法读取归档 {}", export.archive_path.display()))?;
-    println!(
-        "正在上传 {:.1} MB Xcode 工程压缩包...",
-        archive_bytes.len() as f64 / (1024.0 * 1024.0)
-    );
-    github_post(http, &auth.token, &upload_url)
-        .header(CONTENT_TYPE, "application/gzip")
-        .timeout(Duration::from_secs(600))
-        .body(archive_bytes)
-        .send()
-        .await
-        .context("上传 Xcode 归档到 GitHub 失败")?
-        .error_for_status()
-        .context("GitHub 拒绝接收 Xcode 归档附件")?;
+    upload_archive_to_release(
+        http,
+        &auth.token,
+        &repo_slug,
+        release_resp.id,
+        upload_base,
+        &export.archive_path,
+    )
+    .await?;
 
     println!("正在触发 GitHub Actions macOS 云端编译...");
     let prev_ids = fetch_recent_run_ids(http, &auth.token, &repo_slug).await.unwrap_or_default();
@@ -655,6 +674,169 @@ async fn fetch_recent_run_ids(
         .collect())
 }
 
+async fn upload_archive_to_release(
+    http: &reqwest::Client,
+    token: &str,
+    repo_slug: &str,
+    release_id: u64,
+    upload_base: &str,
+    archive_path: &Path,
+) -> Result<()> {
+    let mut file = File::open(archive_path)
+        .with_context(|| format!("无法读取归档 {}", archive_path.display()))?;
+    let total_bytes = file.metadata()?.len();
+    ensure!(total_bytes > 0, "Xcode 归档文件为空，无法上传。");
+
+    let total_parts = archive_part_count(total_bytes, UPLOAD_CHUNK_BYTES);
+    let transfer_http = build_transfer_http_client()?;
+
+    if total_parts == 1 {
+        println!(
+            "正在上传 {:.1} MB Xcode 工程压缩包（HTTP/1.1，支持自动重试）...",
+            total_bytes as f64 / (1024.0 * 1024.0)
+        );
+    } else {
+        println!(
+            "归档大小 {:.1} MB，将拆分为 {total_parts} 个分片（每片 {:.0} MB，HTTP/1.1 独立上传并支持自动重试）...",
+            total_bytes as f64 / (1024.0 * 1024.0),
+            UPLOAD_CHUNK_BYTES as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    let mut uploaded_bytes: u64 = 0;
+    let mut chunk_buf = Vec::with_capacity(UPLOAD_CHUNK_BYTES.min(total_bytes as usize));
+    for part_index in 0..total_parts {
+        let remaining = total_bytes - uploaded_bytes;
+        let expected_len = (remaining as usize).min(UPLOAD_CHUNK_BYTES);
+        chunk_buf.resize(expected_len, 0);
+        file.read_exact(&mut chunk_buf)
+            .with_context(|| format!("读取第 {} 片归档数据失败", part_index + 1))?;
+
+        let asset_name = archive_asset_name(part_index, total_parts);
+        let content_type = if total_parts == 1 {
+            "application/gzip"
+        } else {
+            "application/octet-stream"
+        };
+        let upload_url = format!("{upload_base}?name={asset_name}");
+
+        let part_start = Instant::now();
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 1..=UPLOAD_PART_MAX_ATTEMPTS {
+            if attempt > 1 {
+                let _ = delete_release_asset_by_name(http, token, repo_slug, release_id, &asset_name)
+                    .await;
+            }
+            let send_res = github_post(&transfer_http, token, &upload_url)
+                .header(CONTENT_TYPE, content_type)
+                .timeout(Duration::from_secs(UPLOAD_PART_TIMEOUT_SECS))
+                .body(chunk_buf.clone())
+                .send()
+                .await;
+
+            match send_res {
+                Ok(resp) if resp.status().is_success() => {
+                    last_err = None;
+                    break;
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let snippet: String = body.trim().chars().take(200).collect();
+                    let err = if snippet.is_empty() {
+                        anyhow::anyhow!("HTTP {status}")
+                    } else {
+                        anyhow::anyhow!("HTTP {status}: {snippet}")
+                    };
+                    let retryable = status == StatusCode::UNPROCESSABLE_ENTITY
+                        || status == StatusCode::TOO_MANY_REQUESTS
+                        || status == StatusCode::REQUEST_TIMEOUT
+                        || status.is_server_error();
+                    if !retryable {
+                        return Err(err).context("GitHub 拒绝接收 Xcode 归档附件");
+                    }
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    last_err = Some(anyhow::Error::new(err));
+                }
+            }
+
+            if attempt < UPLOAD_PART_MAX_ATTEMPTS {
+                let wait_secs = (attempt * 2) as u64;
+                eprintln!(
+                    "  ⚠️ 分片 {}/{total_parts} 上传受阻（第 {attempt}/{UPLOAD_PART_MAX_ATTEMPTS} 次）：{}，{wait_secs} 秒后自动重试...",
+                    part_index + 1,
+                    last_err.as_ref().map(|e| format!("{e:#}")).unwrap_or_default()
+                );
+                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+            }
+        }
+
+        if let Some(err) = last_err {
+            return Err(err).with_context(|| {
+                format!(
+                    "上传第 {}/{total_parts} 片归档（{asset_name}）到 GitHub 失败。已导出的本地归档仍保留在 {}，可直接选菜单 4 续传。",
+                    part_index + 1,
+                    archive_path.display()
+                )
+            });
+        }
+
+        uploaded_bytes += expected_len as u64;
+        let elapsed_secs = part_start.elapsed().as_secs_f64().max(0.001);
+        let speed_kbs = (expected_len as f64 / 1024.0) / elapsed_secs;
+        let pct = (uploaded_bytes as f64 / total_bytes as f64) * 100.0;
+        println!(
+            "  [{}/{total_parts}] 已上传 {:.1} / {:.1} MB ({pct:.1}%) · 本片耗时 {:.1}s（{speed_kbs:.0} KB/s）",
+            part_index + 1,
+            uploaded_bytes as f64 / (1024.0 * 1024.0),
+            total_bytes as f64 / (1024.0 * 1024.0),
+            elapsed_secs
+        );
+    }
+
+    println!("✅ Xcode 归档已全部上传完成。");
+    Ok(())
+}
+
+async fn delete_release_asset_by_name(
+    http: &reqwest::Client,
+    token: &str,
+    repo_slug: &str,
+    release_id: u64,
+    asset_name: &str,
+) -> Result<()> {
+    for page in 1..=20 {
+        let list_url = format!(
+            "{GITHUB_API_BASE}/repos/{repo_slug}/releases/{release_id}/assets?per_page=100&page={page}"
+        );
+        let resp = github_get(http, token, &list_url).send().await?;
+        if !resp.status().is_success() {
+            break;
+        }
+        let assets: Vec<ReleaseAssetSummary> = resp.json().await?;
+        let count = assets.len();
+        for asset in assets {
+            if asset.name == asset_name {
+                let del_url =
+                    format!("{GITHUB_API_BASE}/repos/{repo_slug}/releases/assets/{}", asset.id);
+                let _ = http
+                    .delete(&del_url)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .send()
+                    .await;
+            }
+        }
+        if count < 100 {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn download_and_verify_ipa(
     http: &reqwest::Client,
     token: &str,
@@ -666,7 +848,8 @@ async fn download_and_verify_ipa(
     let list_url = format!("{GITHUB_API_BASE}/repos/{repo_slug}/actions/runs/{run_id}/artifacts");
     let artifacts: ArtifactsListResponse = github_get(http, token, &list_url)
         .send()
-        .await?
+        .await
+        .context("查询 GitHub Actions 产物列表失败")?
         .error_for_status()?
         .json()
         .await?;
@@ -679,35 +862,108 @@ async fn download_and_verify_ipa(
     let ua = format!("Unity-IPA-Installer/{}", env!("CARGO_PKG_VERSION"));
     let no_redirect_client = reqwest::Client::builder()
         .user_agent(&ua)
+        .http1_only()
         .redirect(Policy::none())
-        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60))
         .build()?;
-
-    let dl_resp = github_get(&no_redirect_client, token, &artifact.archive_download_url)
-        .send()
-        .await
-        .context("请求 GitHub 产物下载地址失败")?;
-    let zip_bytes = if dl_resp.status().is_redirection() {
-        let loc = dl_resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .context("GitHub 未返回产物下载重定向地址")?;
-        http.get(loc)
-            .timeout(Duration::from_secs(600))
-            .send()
-            .await
-            .context("下载 IPA 压缩包失败")?
-            .error_for_status()?
-            .bytes()
-            .await?
-    } else {
-        dl_resp.error_for_status()?.bytes().await?
-    };
+    let transfer_http = build_transfer_http_client()?;
 
     let ipa_dir = work_dir.join("IPA");
     fs::create_dir_all(&ipa_dir)?;
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("下载的产物不是有效的 ZIP")?;
+    let zip_part_path = ipa_dir.join("unity-ios-unsigned-artifact.zip.part");
+    if zip_part_path.exists() {
+        let _ = fs::remove_file(&zip_part_path);
+    }
+
+    let mut downloaded: u64 = 0;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        let attempt_res: Result<()> = async {
+            let dl_resp = github_get(&no_redirect_client, token, &artifact.archive_download_url)
+                .send()
+                .await
+                .context("请求 GitHub 产物下载地址失败")?;
+
+            let mut resp = if dl_resp.status().is_redirection() {
+                let loc = dl_resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .context("GitHub 未返回产物下载重定向地址")?;
+                let mut req = transfer_http.get(loc);
+                if downloaded > 0 {
+                    req = req.header(RANGE, format!("bytes={downloaded}-"));
+                }
+                tokio::time::timeout(Duration::from_secs(60), req.send())
+                    .await
+                    .context("连接 IPA 产物下载服务器超时")?
+                    .context("下载 IPA 压缩包失败")?
+            } else {
+                dl_resp
+            };
+
+            let status = resp.status();
+            let mut out_file = if downloaded > 0 && status == StatusCode::PARTIAL_CONTENT {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&zip_part_path)?
+            } else if status.is_success() {
+                downloaded = 0;
+                File::create(&zip_part_path)?
+            } else {
+                bail!("下载 IPA 产物返回异常状态（HTTP {status}）。");
+            };
+
+            let mut next_report = ((downloaded / (10 * 1024 * 1024)) + 1) * (10 * 1024 * 1024);
+            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), resp.chunk())
+                .await
+                .context("读取 IPA 压缩包数据超时")?
+                .context("读取 IPA 压缩包数据失败")?
+            {
+                out_file.write_all(&chunk)?;
+                downloaded += chunk.len() as u64;
+                if downloaded >= next_report {
+                    println!(
+                        "  已下载产物 {:.1} MB...",
+                        downloaded as f64 / (1024.0 * 1024.0)
+                    );
+                    next_report += 10 * 1024 * 1024;
+                }
+            }
+            out_file.sync_all()?;
+            Ok(())
+        }
+        .await;
+
+        match attempt_res {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < DOWNLOAD_MAX_ATTEMPTS {
+                    let wait_secs = (attempt * 2) as u64;
+                    eprintln!(
+                        "  ⚠️ 下载 IPA 产物中断（第 {attempt}/{DOWNLOAD_MAX_ATTEMPTS} 次，已下载 {:.1} MB）：{}，{wait_secs} 秒后自动续传...",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        last_err.as_ref().map(|e| format!("{e:#}")).unwrap_or_default()
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                }
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        let _ = fs::remove_file(&zip_part_path);
+        return Err(err).context("下载 GitHub Actions IPA 产物失败");
+    }
+
+    let zip_file = File::open(&zip_part_path).context("无法打开下载的 IPA 产物压缩包")?;
+    let mut archive = ZipArchive::new(zip_file).context("下载的产物不是有效的 ZIP")?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let rel = entry
@@ -724,6 +980,8 @@ async fn download_and_verify_ipa(
             io::copy(&mut entry, &mut out)?;
         }
     }
+    drop(archive);
+    let _ = fs::remove_file(&zip_part_path);
 
     let ipa_path = ipa_dir.join("unity-ios-unsigned.ipa");
     let sha_path = ipa_dir.join("unity-ios-unsigned.ipa.sha256");
@@ -832,6 +1090,21 @@ pub fn normalize_newlines_equal(a: &str, b: &str) -> bool {
     a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
 }
 
+pub fn archive_part_count(file_len: u64, chunk_size: usize) -> usize {
+    if file_len == 0 || chunk_size == 0 || file_len <= chunk_size as u64 {
+        return 1;
+    }
+    file_len.div_ceil(chunk_size as u64) as usize
+}
+
+pub fn archive_asset_name(part_index: usize, total_parts: usize) -> String {
+    if total_parts <= 1 {
+        "unity-ios-xcode.tar.gz".to_owned()
+    } else {
+        format!("unity-ios-xcode.tar.gz.part{part_index:04}")
+    }
+}
+
 pub fn strip_upload_url_template(upload_url: &str) -> &str {
     upload_url
         .split_once('{')
@@ -861,6 +1134,18 @@ mod tests {
     fn normalizes_crlf_and_lf() {
         assert!(normalize_newlines_equal("a\r\nb\r\n", "a\nb\n"));
         assert!(!normalize_newlines_equal("a\nb\n", "a\nc\n"));
+    }
+
+    #[test]
+    fn computes_archive_part_counts_and_names() {
+        assert_eq!(archive_part_count(1024, 8 * 1024 * 1024), 1);
+        assert_eq!(archive_part_count(8 * 1024 * 1024, 8 * 1024 * 1024), 1);
+        assert_eq!(archive_part_count(8 * 1024 * 1024 + 1, 8 * 1024 * 1024), 2);
+        assert_eq!(archive_part_count(249_541_410, 8 * 1024 * 1024), 30);
+
+        assert_eq!(archive_asset_name(0, 1), "unity-ios-xcode.tar.gz");
+        assert_eq!(archive_asset_name(0, 30), "unity-ios-xcode.tar.gz.part0000");
+        assert_eq!(archive_asset_name(29, 30), "unity-ios-xcode.tar.gz.part0029");
     }
 
     #[test]
