@@ -786,10 +786,24 @@ pub fn load_existing_archive(archive_path: &Path) -> Result<ExportArtifact> {
 
 /// Finds the most recently modified `unity-ios-xcode.tar.gz` under `%LOCALAPPDATA%\UnityIpaWorkflow\Builds`.
 pub fn find_latest_exported_archive() -> Option<PathBuf> {
-    let builds_dir = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("UnityIpaWorkflow").join("Builds");
+    find_latest_build_file(&["unity-ios-xcode.tar.gz"])
+}
+
+/// Finds the most recently modified `IPA/unity-ios-unsigned.ipa` under `%LOCALAPPDATA%\UnityIpaWorkflow\Builds`.
+pub fn find_latest_built_ipa() -> Option<PathBuf> {
+    find_latest_build_file(&["IPA", "unity-ios-unsigned.ipa"])
+}
+
+fn find_latest_build_file(relative_segments: &[&str]) -> Option<PathBuf> {
+    let builds_dir = PathBuf::from(env::var_os("LOCALAPPDATA")?)
+        .join("UnityIpaWorkflow")
+        .join("Builds");
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for entry in fs::read_dir(builds_dir).ok()?.flatten() {
-        let candidate = entry.path().join("unity-ios-xcode.tar.gz");
+        let mut candidate = entry.path();
+        for seg in relative_segments {
+            candidate.push(seg);
+        }
         let Ok(meta) = fs::metadata(&candidate) else {
             continue;
         };

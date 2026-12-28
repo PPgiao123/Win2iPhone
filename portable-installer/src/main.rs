@@ -329,7 +329,7 @@ async fn run_interactive_wizard() -> Result<()> {
     let choice = prompt("请选择操作编号（直接按 Enter 默认选 1）")?;
     match choice.as_str() {
         "" | "1" => build_unity_workflow(BuildCliOptions::default()).await,
-        "2" => match choose_ipa()? {
+        "2" => match pick_existing_ipa()? {
             Some(path) => install(path).await,
             None => Ok(()),
         },
@@ -565,6 +565,26 @@ async fn download_existing_release_workflow(opts: BuildCliOptions) -> Result<()>
     println!();
     println!("准备将生成的 IPA 签名并安装到 iPhone...");
     install(ipa_path).await
+}
+
+fn pick_existing_ipa() -> Result<Option<PathBuf>> {
+    if let Some(latest) = unity::find_latest_built_ipa() {
+        let size_mb = fs::metadata(&latest)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        println!("检测到最近编译好的 IPA（{size_mb:.1} MB）：");
+        println!("  {}", latest.display());
+        let answer = prompt(
+            "按 Enter 直接安装此 IPA，输入 c 手动选择其他 .ipa 文件，输入 q 取消",
+        )?;
+        match answer.to_ascii_lowercase().as_str() {
+            "" => return Ok(Some(latest)),
+            "c" => return choose_ipa(),
+            "q" => return Ok(None),
+            _ => bail!("无效输入：{answer}"),
+        }
+    }
+    choose_ipa()
 }
 
 fn pick_existing_archive() -> Result<Option<PathBuf>> {
@@ -929,10 +949,42 @@ async fn apple_login() -> Result<(String, DeveloperSession)> {
         io::stdin().is_terminal(),
         "请在本机交互式终端输入 Apple 账户。"
     );
+    let mut last_email = String::new();
+    loop {
+        let email_label = if last_email.is_empty() {
+            "Apple 账户邮箱（输入 q 取消）".to_owned()
+        } else {
+            format!("Apple 账户邮箱（直接按 Enter 继续使用 {last_email}，输入 q 取消）")
+        };
+        let input = prompt(&email_label)?;
+        if input.eq_ignore_ascii_case("q") {
+            bail!("已取消 Apple 账户登录。");
+        }
+        let email = if input.is_empty() && !last_email.is_empty() {
+            last_email.clone()
+        } else {
+            input
+        };
+        if !email.contains('@') {
+            eprintln!("请输入有效的 Apple 账户邮箱。");
+            continue;
+        }
+        last_email = email.clone();
+
+        match attempt_apple_login(&email).await {
+            Ok(session) => return Ok((email, session)),
+            Err(err) => {
+                eprintln!("错误：{err:#}");
+                let next = prompt("按 Enter 重新输入 Apple 账户/密码重试，输入 q 取消")?;
+                ensure!(!next.eq_ignore_ascii_case("q"), "已取消操作。");
+            }
+        }
+    }
+}
+
+async fn attempt_apple_login(email: &str) -> Result<DeveloperSession> {
     println!("正在连接 Apple 登录服务...");
-    let email = prompt("Apple 账户邮箱")?;
-    ensure!(email.contains('@'), "请输入有效的 Apple 账户邮箱。");
-    let mut account = prepare_apple_account(&email).await?;
+    let mut account = prepare_apple_account(email).await?;
     let password = password::prompt().context("无法读取 Apple 账户密码")?;
     ensure!(!password.is_empty(), "Apple 账户密码为空。");
     println!("正在登录 Apple...");
@@ -945,15 +997,51 @@ async fn apple_login() -> Result<(String, DeveloperSession)> {
     let session = DeveloperSession::from_account(&mut account)
         .await
         .map_err(|error| apple_error("建立 Apple 开发者会话", &error))?;
-    Ok((email, session))
+    Ok(session)
+}
+
+fn apple_auth_code_hint(code: i64) -> Option<&'static str> {
+    match code {
+        -20101 => Some("账户邮箱或密码有误，请核对后重新输入。"),
+        -20970 => Some(
+            "Apple 拒绝了本次登录（常见原因：密码输错、账号触发安全校验或当前网络/Anisette 异常，可核对账密或换用其他已开双重认证的 Apple ID 重试）。",
+        ),
+        -22406 => Some("您的 Apple 账户已被锁定，请先前往 iforgot.apple.com 解锁后再试。"),
+        -22411 | -22421 => Some("触发了 Apple 登录频率或风控限制，请稍后再试或更换网络/Apple ID。"),
+        -20209 => Some("Apple 账户未激活或被停用，请先在苹果官网登录确认账户状态。"),
+        _ => None,
+    }
+}
+
+fn format_apple_server_message(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown error"))
+        .then(|| trimmed.to_owned())
 }
 
 fn apple_error(stage: &str, error: &rootcause::Report) -> anyhow::Error {
     let mut phase = None;
+    let mut fallback_detail = None;
     for entry in error.iter_reports() {
         match entry.downcast_current_context::<isideload::SideloadError>() {
-            Some(isideload::SideloadError::AuthWithMessage(code, _)) => {
-                return anyhow!("{stage}失败（Apple 错误码 {code}）。");
+            Some(isideload::SideloadError::AuthWithMessage(code, message)) => {
+                let server_msg = format_apple_server_message(message);
+                let hint = apple_auth_code_hint(*code);
+                return match (server_msg, hint) {
+                    (Some(msg), Some(h)) => {
+                        anyhow!("{stage}失败（Apple 错误码 {code}）：{msg}\n  提示：{h}")
+                    }
+                    (Some(msg), None) => anyhow!("{stage}失败（Apple 错误码 {code}）：{msg}"),
+                    (None, Some(h)) => anyhow!("{stage}失败（Apple 错误码 {code}）：{h}"),
+                    (None, None) => anyhow!("{stage}失败（Apple 错误码 {code}）。"),
+                };
             }
             Some(isideload::SideloadError::IdeviceError(
                 idevice::IdeviceError::DeveloperModeNotEnabled,
@@ -975,8 +1063,16 @@ fn apple_error(stage: &str, error: &rootcause::Report) -> anyhow::Error {
                 }
                 return anyhow!("{stage}失败：iPhone 的安装服务拒绝了应用。");
             }
-            Some(isideload::SideloadError::DeveloperError(code, _)) => {
+            Some(isideload::SideloadError::DeveloperError(code, message)) => {
+                if let Some(msg) = format_apple_server_message(message) {
+                    return anyhow!("{stage}失败（Apple 开发者错误码 {code}）：{msg}");
+                }
                 return anyhow!("{stage}失败（Apple 开发者错误码 {code}）。");
+            }
+            Some(isideload::SideloadError::InvalidBundle(message)) => {
+                if let Some(msg) = format_apple_server_message(message) {
+                    return anyhow!("{stage}失败（应用包无效）：{msg}");
+                }
             }
             _ => {}
         }
@@ -1008,7 +1104,17 @@ fn apple_error(stage: &str, error: &rootcause::Report) -> anyhow::Error {
         };
         if description.is_some() {
             phase = description;
+        } else if fallback_detail.is_none()
+            && (context.starts_with("SMS 2FA ")
+                || context.starts_with("Additional authentication required:")
+                || context.starts_with("Anisette provisioning failed:")
+                || context.starts_with("Received 429 "))
+        {
+            fallback_detail = format_apple_server_message(&context);
         }
+    }
+    if let Some(detail) = fallback_detail {
+        return anyhow!("{stage}失败：{detail}");
     }
     if let Some(description) = phase {
         return anyhow!("{stage}失败：{description}。");
